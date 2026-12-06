@@ -12,17 +12,14 @@ import {
   CodeSessionRepository,
   InspectionRepository,
 } from "./db/repositories";
-import { DEFAULT_TEXT_MODEL } from "./config/deployment";
-import { getFeatureFlags, getRoutingConfig, DEFAULT_APP_SETTINGS } from "./config/settings.keys";
+import { getFeatureFlags, getRoutingConfig, DEFAULT_APP_SETTINGS, repositoryUrl } from "./config/settings.keys";
 import type { GuiEvent } from "./core/events";
 import { parseJson } from "./core/json";
 import type { AppConfig } from "./env";
-import { runHealingLifecycle } from "./healing/lifecycle";
-import { shouldRunScheduledHealing } from "./cron";
-import { buildContext, type WorkerContext } from "./context";
+import type { WorkerContext } from "./context";
 import type { TriggerHealingOpts } from "./http/api";
 import { isHealingActive } from "./healing/status";
-import { mergeHealingSummary } from "./healing/summary";
+import { parseHealingSummary, mergeHealingSummary } from "./healing/summary";
 import { HomePage } from "./ui/pages/home";
 import { LoginPage } from "./ui/pages/login";
 import { RegisterPage } from "./ui/pages/register";
@@ -34,6 +31,7 @@ import { HealingPage } from "./ui/pages/healing";
 import { HealingAnalysisPage } from "./ui/pages/healing-analysis";
 import { SettingsPage } from "./ui/pages/settings";
 import { ModelsPage } from "./ui/pages/models";
+import { isGitProvider } from "./auth/repository-oauth";
 import { AdminPage } from "./ui/pages/admin";
 import type { AuthedUser } from "./auth/service";
 
@@ -50,19 +48,24 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
     const phase = opts.phase ?? "analyze";
     const autoFix = opts.autoFix ?? opts.trigger === "cron";
     const dryRun = opts.dryRun ?? false;
+    const repoUrl = repositoryUrl(ctx.currentRepo);
+    if (ctx.repositoryClient && !repoUrl) return { runId: "", error: "対象リポジトリを選択してください。" };
 
     if (phase === "fix") {
       const runId = opts.runId ?? "";
       if (!runId) return { runId: "", error: "runId required" };
       const run = await runs.find(runId);
       if (!run) return { runId, error: "run not found" };
+      if (ctx.repositoryClient && parseHealingSummary(run.summary).repoUrl !== repoUrl) {
+        return { runId, error: "対象リポジトリが変わったか不明です。解析をやり直してください。" };
+      }
       if (run.status !== "analyzed") return { runId, error: `cannot fix status: ${run.status}` };
       await runs.update(runId, { status: "queued" });
       const event: GuiEvent = {
         id: crypto.randomUUID(),
         type: "healing.requested",
         userId: opts.userId,
-        payload: { runId, dryRun, trigger: opts.trigger, phase: "fix", autoFix: false },
+        payload: { runId, repoUrl, dryRun, trigger: opts.trigger, phase: "fix", autoFix: false },
         enqueuedAt: now,
       };
       await ctx.ports.emit(event);
@@ -76,7 +79,7 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
       status: "queued",
       trigger: opts.trigger,
       workflow_id: null,
-      summary: null,
+      summary: repoUrl ? JSON.stringify({ repoUrl }) : null,
       tag: null,
       inspection_id: null,
       model: null,
@@ -98,6 +101,7 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
       userId: opts.userId,
       payload: {
         runId,
+        repoUrl,
         dryRun,
         trigger: opts.trigger,
         phase: "analyze",
@@ -144,6 +148,7 @@ export async function buildApp(
   const apiDeps = {
     ...ctx,
     aiKeys: aiKeyStatus(config),
+    cookieSecure: ctx.repositoryOAuth?.origin?.startsWith("https://") ? true : undefined,
     triggerHealing,
     cancelHealing,
   };
@@ -275,8 +280,9 @@ export async function buildApp(
         user={user}
         models={models}
         selectedModel={selectedModel}
-        defaultModel={DEFAULT_TEXT_MODEL}
+        defaultModel={routing.efficiencyModel}
         routing={routing}
+        apiEndpoint={config.apiEndpoint}
       />
     );
   });
@@ -305,12 +311,61 @@ export async function buildApp(
     );
   });
 
-  app.get("/admin", requireAuthMiddleware, (c) => {
+  app.get("/admin", requireAuthMiddleware, async (c) => {
     const identity = c.get("identity");
     if (identity?.user.role !== "admin") {
       return c.redirect("/", 302);
     }
-    return c.html(<AdminPage user={identity?.user} />);
+    c.header("Cache-Control", "no-store");
+    const connections = ctx.repositoryOAuth
+      ? await Promise.all((["github", "gitlab"] as const).map(async (provider) =>
+          ({ provider, ...await ctx.repositoryOAuth!.status(provider) })))
+      : [];
+    const messages: Record<string, string> = {
+      connected: "リポジトリに接続しました。",
+      disconnected: "接続を解除しました。",
+      local_only: "このアプリの接続を解除しました。プロバイダー側の解除は認可済みアプリの画面で確認してください。",
+      failed: "OAuth 接続を完了できませんでした。接続設定を確認してやり直してください。",
+    };
+    return c.html(<AdminPage user={identity?.user} connections={connections}
+      connectionMessage={messages[c.req.query("connection") ?? ""]} />);
+  });
+
+  const authorizeRepositoryConnection = async (c: Context) => {
+    c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    const session = getCookie(c, SESSION_COOKIE);
+    const user = session ? await ctx.auth.resolveSession(session) : null;
+    const provider = c.req.param("provider") ?? "";
+    if (user?.role !== "admin" || !session || !isGitProvider(provider) || !ctx.repositoryOAuth) return null;
+    return { oauth: ctx.repositoryOAuth, provider, session };
+  };
+
+  app.post("/oauth/repositories/:provider/:action{start|disconnect}", async (c) => {
+    const connection = await authorizeRepositoryConnection(c);
+    if (!connection || !connection.oauth.origin || c.req.header("Origin") !== connection.oauth.origin) {
+      return c.text("Forbidden", 403);
+    }
+    const { oauth, provider, session } = connection;
+    try {
+      if (c.req.param("action") === "start") return c.redirect(await oauth.begin(provider, session), 303);
+      const revoked = await oauth.disconnect(provider);
+      return c.redirect(`/admin?connection=${revoked ? "disconnected" : "local_only"}`, 303);
+    } catch {
+      return c.redirect("/admin?connection=failed", 303);
+    }
+  });
+
+  app.get("/oauth/repositories/:provider/callback", async (c) => {
+    const connection = await authorizeRepositoryConnection(c);
+    if (!connection) return c.text("Forbidden", 403);
+    const { oauth, provider, session } = connection;
+    try {
+      await oauth.complete(provider, session, c.req.query("state") ?? "", c.req.query("error") ? undefined : c.req.query("code"));
+      return c.redirect("/admin?connection=connected", 303);
+    } catch {
+      return c.redirect("/admin?connection=failed", 303);
+    }
   });
 
   app.get("/*", (c) => c.notFound());

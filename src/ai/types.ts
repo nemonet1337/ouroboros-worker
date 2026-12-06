@@ -41,6 +41,7 @@ export interface AiDecisionRequest {
   questions: Record<string, AiClefQuestion>;
   /** 判定に使う model id（`provider/model`）。remote backend 用。 */
   model?: string;
+  useDedicatedKey?: false;
 }
 
 /** decision model の回答。形はバックエンド依存なので呼び出し側で解釈する。 */
@@ -70,4 +71,5 @@ export interface AiProvider {
   embed?(texts: string[], model?: string): Promise<number[][]>;
   /** decision model による裁定。decision 非対応バックエンドは undefined。 */
   decide?(req: AiDecisionRequest, local?: LocalDecisionConfig): Promise<AiDecisionResult>;
+  decideBatch?(states: string[], questions: AiDecisionRequest["questions"], local: LocalDecisionConfig): Promise<unknown>;
 }

@@ -112,7 +112,7 @@ describe("UI fragments", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("AI プロバイダーキー");
-    for (const label of ["OpenAI", "Anthropic", "xAI", "OpenRouter", "Laya"]) {
+    for (const label of ["OpenAI", "Anthropic", "xAI", "OpenRouter", "Decision Model API Key"]) {
       expect(body).toContain(label);
     }
     expect(body).toContain("設定済み");

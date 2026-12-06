@@ -248,10 +248,9 @@ describe("LlmGateway.decide", () => {
     const { calls } = recorder(() =>
       json({
         answers: [
-          // level index 0 襍ｷ轤ｹ縺ｮ遒ｺ邇・㍾縺ｿ蟷ｳ蝮・竊・0.1*1 + 0.6*2 + 0.3*3 = 2.2 竊・2
-          { name: "difficulty", answer: { probabilities: { "0": 0.1, "1": 0.6, "2": 0.3 } } },
-          // index 4 竊・5
-          { name: "tier", answer: { choice: "performance" } },
+          { name: "difficulty", type: "score", score: 1.2,
+            probabilities: [{ value: 0, probability: 0.1 }, { value: 1, probability: 0.6 }, { value: 2, probability: 0.3 }] },
+          { name: "tier", type: "choice", choice: "performance" },
         ],
       })
     );
@@ -268,12 +267,17 @@ describe("LlmGateway.decide", () => {
 
     expect(calls[0].url).toBe("https://api.openai.com/v1/decisions");
     const body = JSON.parse(calls[0].init.body as string);
-    expect(body.model).toBe("openai/gpt-6-luna");
+    expect(body.model).toBe("gpt-6-luna");
     expect(body.input).toBe("task");
     expect(body.questions[0]).toMatchObject({ name: "difficulty", type: "score" });
-    expect(body.questions[0].criteria).toEqual(["a", "b", "c"]);
+    expect(body.questions[0].levels).toEqual([
+      { label: "0", description: "a" }, { label: "1", description: "b" }, { label: "2", description: "c" },
+    ]);
+    expect(body.questions[1].choices).toEqual([
+      { value: "efficiency", description: "e" }, { value: "performance", description: "p" },
+    ]);
     // index 0 襍ｷ轤ｹ 竊・1縲・ 縺ｫ豁｣隕丞喧
-    expect(res.answers.difficulty).toMatchObject({ score: 2 });
+    expect(res.answers.difficulty).toMatchObject({ score: 2.2 });
     expect((res.answers.difficulty as { probabilities: Record<string, number> }).probabilities).toEqual({
       "1": 0.1,
       "2": 0.6,
@@ -346,4 +350,47 @@ describe("LlmGateway.decide", () => {
       /decisions/
     );
   });
+});
+
+describe("unified API authentication", () => {
+  it.each([
+    ["anthropic", "https://api.anthropic.com/v1/messages"],
+    ["openai", "https://api.openai.com/v1/chat/completions"],
+    ["xai", "https://api.x.ai/v1/chat/completions"],
+    ["openrouter", "https://openrouter.ai/api/v1/chat/completions"],
+    ["custom", "https://models.example/v1/chat/completions"],
+  ])("routes API_KEY only to the %s endpoint", async (apiEndpoint, url) => {
+    const { calls } = recorder(() => json({
+      content: [{ type: "text", text: "reply" }],
+      choices: [{ message: { content: "reply" } }],
+    }));
+    const gateway = new LlmGateway({ ...KEYS, apiKey: "shared", apiEndpoint, apiBaseUrl: "https://models.example/v1" });
+    expect(await gateway.complete({ ...COMPLETE, model: `${apiEndpoint}/chosen-model` })).toBe("reply");
+    expect(calls[0].url).toBe(url);
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer shared");
+    const other = apiEndpoint === "openai" ? "xai" : "openai";
+    await expect(gateway.complete({ ...COMPLETE, model: `${other}/legacy-model` })).rejects.toThrow("configured endpoint");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("uses a separate OpenAI Decisions key even with another provider selected for inference", async () => {
+    const { calls } = recorder(() => json({ answers: [{ type: "refusal", name: "tier" }] }));
+    const gateway = new LlmGateway({ apiKey: "grok-key", apiEndpoint: "xai", decisionModelKey: "luna-key" });
+    const result = await gateway.decide({ model: "openai/gpt-6-luna", state: "Task", questions: {
+      tier: { type: "choice", instructions: "Choose a tier", criteria: { efficiency: "simple", performance: "complex" } },
+    } });
+    expect(result.answers).toEqual({});
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer luna-key");
+  });
+  it("shares the configured decision key with authenticated Laya file selection", async () => {
+    const { calls } = recorder(() => json({ answers: [] }));
+    const gateway = new LlmGateway({ apiKey: "generation-key", decisionModelKey: "decision-key" });
+    await gateway.decideBatch(
+      ["src/main.ts"], { needed: { type: "noul", instructions: "Is this file needed?" } },
+      { url: "http://127.0.0.1:8000", model: "typed-decisions" },
+    );
+    expect(calls[0].url).toBe("http://127.0.0.1:8000/v1/systemone/batch");
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer decision-key");
+  });
+
 });

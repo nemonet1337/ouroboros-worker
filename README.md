@@ -14,10 +14,8 @@ Ouroboros は問題を検出し、LLM が解析してパッチを生成、Pull R
 - **Node / Docker**: `node:http` + `node:sqlite`（プロセス内臓）+ `LlmGateway`（外部 REST）
 - **Cloudflare**: D1 + Queues + static assets。AI は同じ `LlmGateway`（`fetch` は Workers でも動く）
 
-> **AI ゲートウェイ:** モデル ID は **`provider/model`** 形式
-> （例: `openai/gpt-6-luna`）。キーは `.env`（Node）または Worker の secret
-> （Cloudflare）のみで管理し、GUI には設定済みかどうかだけを返します。
-> 起動には `GITHUB_TOKEN` と、AI キー 1 つ以上が必要です。
+> **AI ゲートウェイ**では、生成用のキーを `API_KEY` に設定し、`API_ENDPOINT` で接続先を選びます。
+> リポジトリへの接続は GitHub／GitLab OAuth または `GITHUB_TOKEN` を使います。
 
 ---
 
@@ -32,7 +30,7 @@ src/
 │   ├── memory.queue.ts      QueueAdapter（逐次キュー）     ← Node 専用
 │   ├── cf.queue.ts          QueueAdapter（CF Queues）      ← Cloudflare 専用
 │   ├── memory.ratelimiter.ts RateLimiter（固定窗口）       ← 共通
-│   └── ai/        LlmGateway（4 プロバイダ）と decisions（Decisions API / Laya）
+│   └── ai/        LlmGateway（プロバイダーと手動設定）と decisions（Decisions API / Laya）
 ├── analytics/     AI 使用量アキュムレータ・コスト見積もり
 ├── analyzers/     AI 解析エンジン（findings のグルーピング・リスク評価）
 ├── auth/          認証・セッション管理
@@ -68,12 +66,12 @@ src/
 | `DbAdapter`     | `node:sqlite`（プロセス内臓）または `rqlite`（別コンテナ） | D1（`D1Adapter`）              |
 | `QueueAdapter`  | インメモリ逐次キュー（`MemoryQueue`） | CF Queues（`CfQueueAdapter`） |
 | `AiProvider`    | `LlmGateway`（OpenAI / Anthropic / xAI / OpenRouter） | 同じ `LlmGateway` |
-| `VcsProvider`   | GitHub (fetch)                   | GitHub (fetch)                 |
-| `HealingRunner` | `RepoRunner`（同一プロセス内、GitHub REST API） | 同じ `RepoRunner` |
+| `VcsProvider`   | GitHub / GitLab (fetch)          | GitHub / GitLab (fetch)                 |
+| `HealingRunner` | `RepoRunner`（同一プロセス内、GitHub / GitLab REST API） | 同じ `RepoRunner` |
 | `RateLimiter`   | 固定窗口インメモリ（`MemoryRateLimiter`） | 同じ（isolate 単位の近似） |
 
 注記: スキャン・修正・コミット・PR 作成は **同一プロセス/isolate の `RepoRunner`** が
-GitHub REST API で実行します。自己修復ライフサイクルは `HealingLifecycle`
+GitHub または GitLab の REST API で実行します。自己修復ライフサイクルは `HealingLifecycle`
 （直列実行）が駆動します。キャンセルは `POST /healing/:runId/cancel` で
 `healing_runs.status` を `canceled` にし、各ステップの前にチェックします。
 
@@ -91,16 +89,41 @@ npm run dev                 # build:css + tsx src/server.ts
 npm start                   # tsx src/server.ts
 ```
 
-`.env` の必須項目:
+#### AI キー
 
-| キー | 必須 | 用途 |
-| --- | --- | --- |
-| `GITHUB_TOKEN` | はい | PR / Issue 作成。`owner/repo` は未設定ならトークンから自動検出 |
-| `OPENAI_API_KEY` | いずれか 1 つ以上 | `openai/*` モデル |
-| `ANTHROPIC_API_KEY` | 〃 | `anthropic/*` モデル |
-| `XAI_API_KEY` | 〃 | `xai/*` モデル |
-| `OPENROUTER_API_KEY` | 〃 | `openrouter/*` モデル |
-| `LAYA_API_KEY` | いいえ | ローカル Laya に Bearer 認証が必要な場合だけ |
+| 変数 | 用途 |
+| --- | --- |
+| `API_KEY` | 生成と埋め込みに使うキー |
+| `API_ENDPOINT` | `anthropic`、`openai`（既定）、`xai`、`openrouter`、`custom` |
+| `API_BASE_URL` | `custom` 選択時の OpenAI 互換 API のベース URL。例は `https://models.example.com/v1` |
+| `DECISION_MODEL_API_KEY` | 選択した判定バックエンドに使う独立したキー（任意） |
+
+キーは Node の `.env` または Worker の Secrets で設定します。`API_ENDPOINT` と
+`API_BASE_URL` は環境変数で指定します。接続先を変更したら、モデル設定で使うモデルを選び直してください。
+手動設定のモデル ID は `custom/<model>` です。手動設定先は HTTPS を使い、Node のループバックに限って HTTP も使えます。
+
+既存の `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`XAI_API_KEY`、`OPENROUTER_API_KEY` は、
+`API_KEY` が未設定なら引き続き使えます。移行時は `API_KEY` と接続先をセットで設定してください。
+Laya で認証が必要な場合は `LAYA_API_KEY` から `DECISION_MODEL_API_KEY` に移行できます。
+旧キーも Laya に限って使えます。
+
+OpenAI の生成には現在 API キーを使います。Cloudflare Workers の OpenAI OAuth は
+リモートホスト向けの ChatGPT プラン連携が承認されてから追加する予定です。
+[OpenAI の連携ガイド](https://developers.openai.com/siwc/token-sharing-open-source)
+
+#### GitHub／GitLab のリポジトリ OAuth
+
+1. GitHub OAuth App または GitLab.com の OAuth アプリケーションを登録します。
+   GitLab では `api` スコープと **Confidential** を選びます。GitHub は `repo` スコープを要求します。
+2. `OAUTH_PUBLIC_ORIGIN` にアプリのオリジンを設定し、完全一致のコールバック URL を登録します。
+   - GitHub は `https://ouroboros.example.com/oauth/repositories/github/callback`
+   - GitLab は `https://ouroboros.example.com/oauth/repositories/gitlab/callback`
+3. `GITHUB_OAUTH_CLIENT_ID` と `GITHUB_OAUTH_CLIENT_SECRET`、または
+   `GITLAB_OAUTH_CLIENT_ID` と `GITLAB_OAUTH_CLIENT_SECRET` を設定します。
+   `openssl rand -base64 32` で生成した鍵を `OAUTH_ENCRYPTION_KEY` に保存します。
+   クライアントシークレットと暗号化鍵は `.env` または Worker の Secrets で設定します。
+4. Ouroboros の管理者でログインし、管理画面で接続してから、ダッシュボードで共有リポジトリを選択します。
+   定期修復も同じ接続を使います。既存の `GITHUB_TOKEN` を使う場合は **GitHub Token** を選択します。
 
 任意項目: `PORT`（既定 3000）、`OURO_DATA_DIR`（既定 `./data`）、
 `OURO_DB_PATH`（既定 `<dataDir>/ouroboros.sqlite`）、
@@ -108,7 +131,7 @@ npm start                   # tsx src/server.ts
 `OURO_DB=rqlite` + `OURO_RQLITE_URL=http://127.0.0.1:4001` で別サーバーの
 SQLite（rqlite）に接続するモードにも切り替えられます。
 
-必須キーが無い場合は起動せず、エラーメッセージを出して終了します。
+Node の起動には AI キーと、いずれかのリポジトリ接続方式の設定が必要です。
 
 ### 管理者アカウント
 
@@ -150,7 +173,7 @@ npx wrangler d1 create ouroboros
 scripts/resolve-d1.sh
 #   または D1_DATABASE_ID=<uuid> scripts/resolve-d1.sh
 
-# 3. マイグレーションを適用（初回のみ。.sql は wrangler が順に適用する）
+# 3. デプロイ前に未適用のマイグレーションを適用
 npm run d1:migrate
 
 # 4. キューを作成（初回のみ）
@@ -158,8 +181,8 @@ npx wrangler queues create ouroboros-gui-events
 npx wrangler queues create ouroboros-dlq
 
 # 5. secret を設定
-npx wrangler secret put GITHUB_TOKEN
-npx wrangler secret put OPENAI_API_KEY     # 他プロバイダでも可
+npx wrangler secret put API_KEY
+# 必要に応じて DECISION_MODEL_API_KEY と、リポジトリ OAuth または GITHUB_TOKEN を設定
 
 # 6. ビルド（build:css）→ デプロイ
 npm run deploy
@@ -207,7 +230,7 @@ WARP 必須の環境では Deploy command を `npm run deploy -- --var ACCESS_JW
 ### AI モデル
 
 モデル ID は `provider/model`。`openai/*`・`anthropic/*`・`xai/*`・
-`openrouter/*` を用い、OpenRouter 経由は `openrouter/openai/gpt-6-luna` のように
+`openrouter/*`・`custom/*` を用い、OpenRouter 経由は `openrouter/openai/gpt-6-luna` のように
 二重に付けます。
 
 `/models` で用途ごとに 3 つ選択します（システム全体で共有）。
@@ -230,7 +253,7 @@ WARP 必須の環境では Deploy command を `npm run deploy -- --var ACCESS_JW
 
 | backend | 接続先 | 制約 |
 | --- | --- | --- |
-| `remote`（既定） | OpenAI Decisions API（`POST /v1/decisions`、モデルは `gpt-6-luna` のみ・限定プレビュー）または OpenRouter Decisions（`POST /api/alpha/decisions`、`openrouter/typesafe/jev-1.13`） | `anthropic/*`・`xai/*` は decisions 非対応 |
+| `remote`（既定） | OpenAI Decisions API（`POST /v1/decisions`、モデルは `gpt-6-luna` のみ）または OpenRouter Decisions（`POST /api/alpha/decisions`、`openrouter/typesafe/jev-1.13`） | `anthropic/*`・`xai/*` は decisions 非対応 |
 | `local` | ローカル laya-serve（`POST {url}/v1/systemone`、Jev 互換） | 既定 `http://127.0.0.1:8000`、モデルは `typed-decisions` |
 
 ローカル Laya のセットアップ:

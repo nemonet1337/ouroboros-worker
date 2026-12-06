@@ -5,6 +5,7 @@ interface RqliteResult {
   /** associative=true のときだけ現れる行配列。 */
   rows?: Record<string, unknown>[];
   error?: string;
+  rows_affected?: number;
 }
 
 interface RqliteResponse {
@@ -41,8 +42,9 @@ export class RqliteAdapter implements DbAdapter {
     return (json.results?.[0]?.rows ?? []) as T[];
   }
 
-  async exec(sql: string, params: SqlParam[] = []): Promise<void> {
-    await this.#post("/db/execute", [[sql, ...params]]);
+  async exec(sql: string, params: SqlParam[] = []): Promise<number> {
+    const result = await this.#post("/db/execute", [[sql, ...params]]);
+    return result.results?.[0]?.rows_affected ?? 0;
   }
 
   async batch(statements: { sql: string; params?: SqlParam[] }[]): Promise<void> {

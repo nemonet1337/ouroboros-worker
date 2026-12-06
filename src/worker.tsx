@@ -15,15 +15,12 @@ import type { GuiEvent } from "./core/events";
  * （0013 の ALTER TABLE は非冪等なので runMigrations() は呼ばない）。
  */
 
-let cachedApp: Awaited<ReturnType<typeof buildApp>> | undefined;
+let baseContext: Awaited<ReturnType<typeof buildContextFromBindings>> | undefined;
 
 async function getApp(env: CloudflareBindings) {
-  if (!cachedApp) {
-    const config = configFromBindings(env);
-    const ctx = await buildContextFromBindings(env);
-    cachedApp = await buildApp(config, ctx, null);
-  }
-  return cachedApp;
+  baseContext ??= await buildContextFromBindings(env);
+  const context = await baseContext.withRepository?.() ?? baseContext;
+  return buildApp(configFromBindings(env), context, null);
 }
 
 export default {

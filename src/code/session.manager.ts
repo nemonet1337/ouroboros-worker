@@ -3,6 +3,7 @@ import type { CodeRunner } from "../core/runner";
 import type { CodeSessionStatus, CodeSessionRow, Patch } from "../types";
 import type { VcsProvider } from "../core/vcs";
 import type { RoutingConfig } from "../config/routing";
+import { repositoryUrl, type SelectedRepo } from "../config/settings.keys";
 import type { RouteDecision } from "../ai/router";
 
 export interface CreateSessionOpts {
@@ -27,7 +28,8 @@ export interface GenerateOpts {
 export class CodeSessionManager {
   constructor(
     private readonly db: DbAdapter,
-    private readonly runner: CodeRunner
+    private readonly runner: CodeRunner,
+    private readonly selectedRepo?: SelectedRepo,
   ) {}
 
   async create(opts: CreateSessionOpts): Promise<string> {
@@ -184,47 +186,49 @@ export class CodeSessionManager {
     if (!row) throw new Error("code session not found");
     if (row.status !== "generated") throw new Error(`cannot apply from status: ${row.status}`);
     if (!row.generated_patches) throw new Error("no patches to apply");
+    if (this.selectedRepo && row.repo_url.toLowerCase() !== repositoryUrl(this.selectedRepo).toLowerCase()) {
+      throw new Error("対象リポジトリの選択が変更されました。");
+    }
 
     const patches: Patch[] = JSON.parse(row.generated_patches);
     const branch = `code/${id.slice(0, 8)}`;
 
-    await this.updateStatus(id, userId, "applying");
-
-    for (const patch of patches) {
-      await this.runner.write({
-        sessionId: id,
-        files: [{ path: patch.file, content: patch.fixedContent }],
-      });
-    }
-
-    await this.runner.commit({
-      sessionId: id,
-      message: `${row.title}\n\n${row.instruction}`,
-    });
-
-    const pushResult = await this.runner.push({
-      sessionId: id,
-      branch,
-    });
-
-    if (!pushResult.success) {
-      await this.updateStatus(id, userId, "failed");
-      throw new Error("failed to push branch");
-    }
-
-    const pr = await vcs.createPR({
-      branch,
-      baseBranch: row.base_branch,
-      title: row.title,
-      body: `## Code Mode\n\n${row.instruction}\n\nGenerated patches applied automatically.`,
-    });
-
-    await this.db.exec(
-      `UPDATE code_sessions SET status = ?, applied_branch = ?, pr_number = ?, pr_url = ?, updated_at = ? WHERE id = ?`,
-      ["applied", branch, pr.number, pr.url, Date.now(), id]
+    const claimedAt = Date.now();
+    const claimed = await this.db.exec(
+      "UPDATE code_sessions SET status = 'applying', updated_at = ? WHERE id = ? AND user_id = ? AND status = 'generated'",
+      [claimedAt, id, userId],
     );
+    if (claimed === 0) throw new Error("code session is already being applied");
+    try {
+      await this.runner.publish({
+        sessionId: id,
+        branch,
+        message: `${row.title}\n\n${row.instruction}`,
+        files: patches.map((patch) => ({ path: patch.file, content: patch.fixedContent })),
+      });
 
-    return { prNumber: pr.number, prUrl: pr.url };
+      const pr = await vcs.createPR({
+        branch,
+        baseBranch: row.base_branch,
+        title: row.title,
+        body: `## Code Mode\n\n${row.instruction}\n\nGenerated patches applied automatically.`,
+      });
+
+      await this.db.exec(
+        `UPDATE code_sessions SET status = ?, applied_branch = ?, pr_number = ?, pr_url = ?, updated_at = ?
+         WHERE id = ? AND user_id = ? AND status = 'applying' AND updated_at = ?`,
+        ["applied", branch, pr.number, pr.url, Date.now(), id, userId, claimedAt]
+      );
+
+      return { prNumber: pr.number, prUrl: pr.url };
+    } catch (err) {
+      await this.db.exec(
+        `UPDATE code_sessions SET status = 'generated', updated_at = ?
+         WHERE id = ? AND user_id = ? AND status = 'applying' AND updated_at = ?`,
+        [Date.now(), id, userId, claimedAt],
+      );
+      throw err;
+    }
   }
 
   async dismiss(id: string, userId: string): Promise<void> {

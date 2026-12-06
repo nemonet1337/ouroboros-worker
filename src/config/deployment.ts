@@ -31,7 +31,7 @@ export const LAYA_FILE_BATCH_LIMIT = 64;
  */
 export const MAX_RANKED_CHUNKS = 96;
 
-const PROVIDERS = ["openai", "anthropic", "xai", "openrouter"] as const;
+const PROVIDERS = ["openai", "anthropic", "xai", "openrouter", "custom"] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
 
 export function isEmbeddingTask(task: string | undefined): boolean {
@@ -68,7 +68,7 @@ export function isDecisionProvider(provider: string): boolean {
 
 /** 埋め込みに対応する provider か。 */
 export function isEmbeddingProvider(provider: string): boolean {
-  return provider === "openai" || provider === "xai" || provider === "openrouter";
+  return provider === "openai" || provider === "xai" || provider === "openrouter" || provider === "custom";
 }
 
 /** 埋め込みモデルとして保存可能か（anthropic は非対応）。 */

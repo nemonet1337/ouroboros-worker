@@ -6,7 +6,7 @@
 import type { AiProvider, LocalDecisionConfig } from "../ai/types";
 import type { DbAdapter } from "../db/adapter";
 import type {
-  CodeCommitResult,
+  CodePublishOptions,
   CodeGenerateOptions,
   CodeGenerateResult,
   CodeInitOptions,
@@ -14,14 +14,14 @@ import type {
   CodeReadResult,
   CodeRunner,
   CodeSearchResult,
-  CodeWriteResult,
   HealingRunner,
   RunFixOptions,
   RunnerFixResult,
   RunnerScanResult,
 } from "../core/runner";
 import type { Patch } from "../types";
-import type { GitHubProvider } from "../core/vcs";
+import type { RepositoryVcs } from "../core/vcs";
+import { parseRepositoryUrl, repositoryUrl, type SelectedRepo } from "../config/settings.keys";
 import { DEFAULT_TEXT_MODEL, isProviderModelId } from "../config/deployment";
 import { DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "../config/routing";
 import { assembleContext } from "../code/context.assembler";
@@ -49,15 +49,16 @@ export class RepoRunner implements HealingRunner, CodeRunner {
   readonly kind = "local" as const;
 
   constructor(
-    private readonly vcs: GitHubProvider,
+    private readonly vcs: RepositoryVcs,
     private readonly ai: AiProvider,
-    private readonly db: DbAdapter
+    private readonly db: DbAdapter,
+    private readonly selectedRepo: SelectedRepo,
   ) {}
 
   // ── Healing ──────────────────────────────────────────────────────────────
 
   async scan(): Promise<RunnerScanResult> {
-    if (!this.vcs.owner || !this.vcs.repo) {
+    if (!this.selectedRepo.owner || !this.selectedRepo.repo) {
       throw new Error("対象リポジトリが設定されていません（settings.selected_repo を確認してください）");
     }
     const files = await this.vcs.getRepoFiles(500);
@@ -93,14 +94,13 @@ export class RepoRunner implements HealingRunner, CodeRunner {
   }
 
   async applyFix(opts: RunFixOptions): Promise<RunnerFixResult> {
-    if (!this.vcs.owner || !this.vcs.repo) {
+    if (!this.selectedRepo.owner || !this.selectedRepo.repo) {
       return { success: false, patches: [], validationOutput: "対象リポジトリが未設定", iterations: 0 };
     }
 
     try {
       const baseBranch = opts.baseBranch || (await this.vcs.getDefaultBranch());
       const baseSha = await this.vcs.getRef(baseBranch);
-      const baseTreeSha = await this.vcs.getCommitTreeSha(baseSha);
 
       // findings に含まれるファイルパスだけを対象にする（全 blob 走査はしない）
       const targetPaths = uniquePaths(
@@ -127,13 +127,14 @@ export class RepoRunner implements HealingRunner, CodeRunner {
       const query = findingQuery || targetPaths.join(" ");
       if (query.trim()) {
         try {
-          const repo = await this.vcs.getRepoFiles(200, baseBranch);
+          const repo = await this.vcs.getRepoFiles(200, baseSha);
           const byPath = new Map(repo.map((f) => [f.path, f.content]));
           const { picked } = await pickFilesByLuna({
             ai: this.ai,
             repoMap: [...byPath.keys()],
             query,
             maxFiles: 3,
+            model: opts.routing?.efficiencyModel ?? model,
             ...(opts.routing ? { local: localFileSelectionConfig(opts.routing) } : {}),
           });
           for (const p of uniquePaths(picked).filter((p) => !targetPaths.includes(p)).slice(0, 3)) {
@@ -148,7 +149,7 @@ export class RepoRunner implements HealingRunner, CodeRunner {
       const patches: Patch[] = [];
       let maxIterations = 0;
       for (const path of targetPaths) {
-        const file = await this.vcs.readFileContent(path, baseBranch);
+        const file = await this.vcs.readFileContent(path, baseSha);
         if (!file) continue;
 
         const findings = opts.group.findings.filter((f) => {
@@ -224,21 +225,11 @@ export class RepoRunner implements HealingRunner, CodeRunner {
         ? `${opts.branchPrefix}-${crypto.randomUUID().slice(0, 8)}`
         : `ouro-fix-${crypto.randomUUID().slice(0, 8)}`;
 
-      const blobShas: string[] = [];
-      for (const patch of patches) {
-        blobShas.push(await this.vcs.createBlob(patch.fixedContent));
-      }
-
-      const treeEntries = patches.map((p, i) => ({ path: p.file, sha: blobShas[i] }));
-      const newTreeSha = await this.vcs.createTree(baseTreeSha, treeEntries);
-      const commitSha = await this.vcs.createCommit(
-        `fix: auto-heal ${patches.length} file(s) [ouroboros]`,
-        newTreeSha,
-        [baseSha]
-      );
-
       if (!opts.dryRun) {
-        await this.vcs.createOrUpdateRef(branch, commitSha);
+        await this.vcs.writeBranch({
+          branch, baseSha, message: `fix: auto-heal ${patches.length} file(s) [ouroboros]`,
+          files: patches.map((patch) => ({ path: patch.file, content: patch.fixedContent })),
+        });
       }
 
       return {
@@ -283,42 +274,18 @@ export class RepoRunner implements HealingRunner, CodeRunner {
     );
   }
 
-  private parseOwnerRepo(repoUrl: string): { owner: string; repo: string } | null {
-    const [owner, repo] = repoUrl
-      .replace(/https:\/\/github\.com\//, "")
-      .replace(/\/$/, "")
-      .split("/");
-    if (!owner || !repo) return null;
-    return { owner, repo };
-  }
-
-  /** セッション用に一時的に owner/repo を差し替え、処理後に戻す。 */
-  private async withRepo<T>(
-    owner: string,
-    repo: string,
-    fn: () => Promise<T>
-  ): Promise<T> {
-    const prevOwner = this.vcs.owner;
-    const prevRepo = this.vcs.repo;
-    this.vcs.setRepo(owner, repo);
-    try {
-      return await fn();
-    } finally {
-      this.vcs.setRepo(prevOwner, prevRepo);
-    }
+  private isSelected(value: string): boolean {
+    const repo = parseRepositoryUrl(value);
+    return !!repo && repositoryUrl(repo).toLowerCase() === repositoryUrl(this.selectedRepo).toLowerCase();
   }
 
   async init(opts: CodeInitOptions): Promise<CodeInitResult> {
-    const parsed = this.parseOwnerRepo(opts.repoUrl || "");
-    if (!parsed) return { success: false, repoPath: "", fileList: [] };
+    if (!this.isSelected(opts.repoUrl)) return { success: false, repoPath: "", fileList: [] };
 
     const branch = opts.branch || "main";
     let fileList: string[] = [];
     try {
-      fileList = await this.withRepo(parsed.owner, parsed.repo, async () => {
-        const files = await this.vcs.getRepoFiles(200, branch);
-        return files.map((f) => f.path);
-      });
+      fileList = (await this.vcs.getRepoFiles(200, branch)).map((f) => f.path);
     } catch {
       // file list is optional
     }
@@ -332,7 +299,7 @@ export class RepoRunner implements HealingRunner, CodeRunner {
 
     return {
       success: true,
-      repoPath: `https://github.com/${parsed.owner}/${parsed.repo}`,
+      repoPath: repositoryUrl(this.selectedRepo),
       fileList,
     };
   }
@@ -340,24 +307,21 @@ export class RepoRunner implements HealingRunner, CodeRunner {
   async read(opts: { sessionId: string; paths: string[] }): Promise<CodeReadResult> {
     const session = await this.getSession(opts.sessionId);
     if (!session) return { files: [] };
-    const parsed = this.parseOwnerRepo(session.repoUrl);
-    if (!parsed) return { files: [] };
+    if (!this.isSelected(session.repoUrl)) return { files: [] };
 
     const result: { path: string; content: string }[] = [];
-    await this.withRepo(parsed.owner, parsed.repo, async () => {
-      for (const p of opts.paths) {
-        const staged = await this.db.query<{ value: string }>(
-          `SELECT value FROM code_session_cache WHERE session_id = ? AND key = ?`,
-          [opts.sessionId, `staged:${p}`]
-        );
-        if (staged[0]) {
-          result.push({ path: p, content: staged[0].value });
-          continue;
-        }
-        const file = await this.vcs.readFileContent(p, session.branch);
-        if (file) result.push({ path: p, content: file.content });
+    for (const p of opts.paths) {
+      const staged = await this.db.query<{ value: string }>(
+        `SELECT value FROM code_session_cache WHERE session_id = ? AND key = ?`,
+        [opts.sessionId, `staged:${p}`]
+      );
+      if (staged[0]) {
+        result.push({ path: p, content: staged[0].value });
+        continue;
       }
-    });
+      const file = await this.vcs.readFileContent(p, session.branch);
+      if (file) result.push({ path: p, content: file.content });
+    }
     return { files: result };
   }
 
@@ -368,108 +332,61 @@ export class RepoRunner implements HealingRunner, CodeRunner {
   }): Promise<CodeSearchResult> {
     const session = await this.getSession(opts.sessionId);
     if (!session) return { results: [] };
-    const parsed = this.parseOwnerRepo(session.repoUrl);
-    if (!parsed) return { results: [] };
+    if (!this.isSelected(session.repoUrl)) return { results: [] };
 
-    return this.withRepo(parsed.owner, parsed.repo, async () => {
-      const results: { file: string; line: number; content: string }[] = [];
-      const globPattern =
-        opts.type === "glob"
-          ? new RegExp(
-              `^${opts.query.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`
-            )
-          : null;
+    const results: { file: string; line: number; content: string }[] = [];
+    const globPattern =
+      opts.type === "glob"
+        ? new RegExp(
+            `^${opts.query.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`
+          )
+        : null;
 
-      if (globPattern) {
-        const cached = await this.db.query<{ value: string }>(
-          `SELECT value FROM code_session_cache WHERE session_id = ? AND key = 'fileList'`,
-          [opts.sessionId]
-        );
-        let paths: string[] = [];
-        if (cached[0]?.value) {
-          try {
-            paths = JSON.parse(cached[0].value) as string[];
-          } catch {
-            paths = [];
-          }
+    if (globPattern) {
+      const cached = await this.db.query<{ value: string }>(
+        `SELECT value FROM code_session_cache WHERE session_id = ? AND key = 'fileList'`,
+        [opts.sessionId]
+      );
+      let paths: string[] = [];
+      if (cached[0]?.value) {
+        try {
+          paths = JSON.parse(cached[0].value) as string[];
+        } catch {
+          paths = [];
         }
-        if (paths.length === 0) {
-          const files = await this.vcs.getRepoFiles(80, session.branch);
-          paths = files.map((f) => f.path);
-        }
-        for (const p of paths) {
-          if (globPattern.test(p)) results.push({ file: p, line: 1, content: "" });
-        }
-        return { results: results.slice(0, 500) };
       }
-
-      const files = await this.vcs.getRepoFiles(80, session.branch);
-      for (const file of files) {
-        const lines = file.content.split("\n");
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].includes(opts.query)) {
-            results.push({ file: file.path, line: i + 1, content: lines[i].slice(0, 200) });
-          }
-        }
+      if (paths.length === 0) {
+        const files = await this.vcs.getRepoFiles(80, session.branch);
+        paths = files.map((f) => f.path);
+      }
+      for (const p of paths) {
+        if (globPattern.test(p)) results.push({ file: p, line: 1, content: "" });
       }
       return { results: results.slice(0, 500) };
-    });
-  }
-
-  async write(opts: {
-    sessionId: string;
-    files: { path: string; content: string }[];
-  }): Promise<CodeWriteResult> {
-    for (const f of opts.files) {
-      await this.cacheSet(opts.sessionId, `staged:${f.path}`, f.content);
     }
-    return { success: true, files: opts.files.map((f) => f.path) };
-  }
 
-  async commit(opts: { sessionId: string; message: string }): Promise<CodeCommitResult> {
-    const session = await this.getSession(opts.sessionId);
-    if (!session) return { success: false, commitHash: "" };
-    const parsed = this.parseOwnerRepo(session.repoUrl);
-    if (!parsed) return { success: false, commitHash: "" };
-
-    return this.withRepo(parsed.owner, parsed.repo, async () => {
-      const rows = await this.db.query<{ key: string; value: string }>(
-        `SELECT key, value FROM code_session_cache WHERE session_id = ? AND key LIKE 'staged:%'`,
-        [opts.sessionId]
-      );
-      if (rows.length === 0) return { success: false, commitHash: "" };
-
-      const baseSha = await this.vcs.getRef(session.branch);
-      const baseTreeSha = await this.vcs.getCommitTreeSha(baseSha);
-
-      const blobShas: { path: string; sha: string }[] = [];
-      for (const row of rows) {
-        const path = row.key.replace("staged:", "");
-        blobShas.push({ path, sha: await this.vcs.createBlob(row.value) });
+    const files = await this.vcs.getRepoFiles(80, session.branch);
+    for (const file of files) {
+      const lines = file.content.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].includes(opts.query)) {
+          results.push({ file: file.path, line: i + 1, content: lines[i].slice(0, 200) });
+        }
       }
-
-      const treeSha = await this.vcs.createTree(baseTreeSha, blobShas);
-      const commitSha = await this.vcs.createCommit(opts.message, treeSha, [baseSha]);
-      await this.cacheSet(opts.sessionId, "lastCommitSha", commitSha);
-      return { success: true, commitHash: commitSha };
-    });
+    }
+    return { results: results.slice(0, 500) };
   }
 
-  async push(opts: { sessionId: string; branch: string }): Promise<{ success: boolean }> {
+  async publish(opts: CodePublishOptions): Promise<void> {
     const session = await this.getSession(opts.sessionId);
-    if (!session) return { success: false };
-    const parsed = this.parseOwnerRepo(session.repoUrl);
-    if (!parsed) return { success: false };
-
-    return this.withRepo(parsed.owner, parsed.repo, async () => {
-      const rows = await this.db.query<{ value: string }>(
-        `SELECT value FROM code_session_cache WHERE session_id = ? AND key = 'lastCommitSha'`,
-        [opts.sessionId]
-      );
-      if (!rows[0]) return { success: false };
-      await this.vcs.createOrUpdateRef(opts.branch, rows[0].value);
-      return { success: true };
-    });
+    if (!session || !this.isSelected(session.repoUrl)) throw new Error("対象リポジトリの選択が変更されました。");
+    if (opts.files.length === 0) throw new Error("No files to publish");
+    const [row] = await this.db.query<{ value: string }>(
+      "SELECT value FROM code_session_cache WHERE session_id = ? AND key = 'generatedBaseSha'",
+      [opts.sessionId],
+    );
+    const baseSha = row?.value ?? await this.vcs.getRef(session.branch);
+    await this.vcs.writeBranch({ branch: opts.branch, baseSha, message: opts.message, files: opts.files });
   }
 
   async generate(opts: CodeGenerateOptions): Promise<CodeGenerateResult> {
@@ -478,57 +395,57 @@ export class RepoRunner implements HealingRunner, CodeRunner {
 
     const session = await this.getSession(opts.sessionId);
     if (!session) return { patches: [], model: explicitModel, error: "session not found" };
-    const parsed = this.parseOwnerRepo(session.repoUrl);
-    if (!parsed) return { patches: [], model: explicitModel, error: "invalid repo url" };
+    if (!this.isSelected(session.repoUrl)) return { patches: [], model: explicitModel, error: "invalid repo url" };
 
-    return this.withRepo(parsed.owner, parsed.repo, async () => {
-      let files: Array<{ path: string; content: string }> = [];
-      try {
-        files = await this.vcs.getRepoFiles(200, session.branch);
-        if (files.length > 0) {
-          await this.cacheSet(opts.sessionId, "fileList", JSON.stringify(files.map((f) => f.path)));
-        }
-      } catch {
-        // proceed without tarball
+    const baseSha = await this.vcs.getRef(session.branch);
+    let files: Array<{ path: string; content: string }> = [];
+    try {
+      files = await this.vcs.getRepoFiles(200, baseSha);
+      if (files.length > 0) {
+        await this.cacheSet(opts.sessionId, "fileList", JSON.stringify(files.map((f) => f.path)));
       }
+    } catch {
+      // proceed without tarball
+    }
 
-      const config = opts.routing ?? DEFAULT_ROUTING_CONFIG;
-      const assembled = await assembleContext({
-        query: opts.instruction,
-        ai: this.ai,
-        files,
-        maxFiles: 8,
-        maxChars: 12_000,
-        embedModel: config.embedModel,
-        local: localFileSelectionConfig(config),
-      });
-
-      // 明示指定があれば判定を飛ばす。無指定なら難易度で Efficiency / Performance を選ぶ。
-      const route: RouteDecision | undefined = opts.modelOverride
-        ? {
-            model: explicitModel,
-            reasoningEffort: opts.reasoningEffort ?? config.efficiencyEffort,
-            difficulty: null,
-            tier: "unknown",
-            decisionAvailable: false,
-          }
-        : await decideRoute({
-            ai: this.ai,
-            instruction: opts.instruction,
-            summary: { repoFileCount: files.length, snippets: assembled.snippets },
-            config,
-          });
-
-      const result = await runHarness({
-        instruction: opts.instruction,
-        model: route.model,
-        reasoningEffort: route.reasoningEffort,
-        ai: this.ai,
-        assembled,
-      });
-      await this.cacheSet(opts.sessionId, "harnessTrace", JSON.stringify(result.trace));
-      return { ...result, model: route.model, route };
+    const config = opts.routing ?? DEFAULT_ROUTING_CONFIG;
+    const assembled = await assembleContext({
+      query: opts.instruction,
+      ai: this.ai,
+      files,
+      maxFiles: 8,
+      maxChars: 12_000,
+      embedModel: config.embedModel,
+      selectionModel: config.efficiencyModel,
+      local: localFileSelectionConfig(config),
     });
+
+    // 明示指定があれば判定を飛ばす。無指定なら難易度で Efficiency / Performance を選ぶ。
+    const route: RouteDecision | undefined = opts.modelOverride
+      ? {
+          model: explicitModel,
+          reasoningEffort: opts.reasoningEffort ?? config.efficiencyEffort,
+          difficulty: null,
+          tier: "unknown",
+          decisionAvailable: false,
+        }
+      : await decideRoute({
+          ai: this.ai,
+          instruction: opts.instruction,
+          summary: { repoFileCount: files.length, snippets: assembled.snippets },
+          config,
+        });
+
+    const result = await runHarness({
+      instruction: opts.instruction,
+      model: route.model,
+      reasoningEffort: route.reasoningEffort,
+      ai: this.ai,
+      assembled,
+    });
+    await this.cacheSet(opts.sessionId, "harnessTrace", JSON.stringify(result.trace));
+    if (result.patches.length) await this.cacheSet(opts.sessionId, "generatedBaseSha", baseSha);
+    return { ...result, model: route.model, route };
   }
 }
 

@@ -6,11 +6,11 @@ import {
   type UserRow,
 } from "../db/repositories";
 import { hashPassword, verifyPassword } from "./password";
+import { getRoutingConfig } from "../config/settings.keys";
 import { newId, newSessionId } from "./tokens";
 import {
   isProviderModelId,
   remapRetiredModel,
-  DEFAULT_TEXT_MODEL,
 } from "../config/deployment";
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
@@ -167,13 +167,12 @@ export class AuthService {
   }
 
   /**
-   * users.model → DEFAULT_TEXT_MODEL。
+   * users.model → 設定済みの Efficiency モデル。
    * 廃止済みモデル（GLM）は保存値を書き換えず、読み取り時に既定へ寄せる。
    * userId が無い場合（cron トリガー等）はデフォルトを返す。
    */
   async resolveModel(userId: string | null | undefined): Promise<string> {
-    if (!userId) return DEFAULT_TEXT_MODEL;
-    const stored = await this.users.getModel(userId);
-    return remapRetiredModel(stored) ?? DEFAULT_TEXT_MODEL;
+    const stored = userId ? await this.users.getModel(userId) : null;
+    return remapRetiredModel(stored) ?? (await getRoutingConfig(this.settings)).efficiencyModel;
   }
 }

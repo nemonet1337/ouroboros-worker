@@ -36,6 +36,7 @@ export async function assembleContext(opts: {
   targetPaths?: string[];
   /** 埋め込みモデル ID。省略時はプロバイダの既定。 */
   embedModel?: string;
+  selectionModel?: string;
   /** ローカル Laya のファイル選択を使う設定。 */
   local?: LocalDecisionConfig & { fileSelection: boolean };
 }): Promise<AssembledContext> {
@@ -48,6 +49,7 @@ export async function assembleContext(opts: {
     topK: opts.topK ?? DEFAULT_TOP_K,
     targetPaths: opts.targetPaths,
     embedModel: opts.embedModel,
+    selectionModel: opts.selectionModel,
     ...(opts.local ? { local: opts.local } : {}),
   });
   return {
@@ -68,6 +70,7 @@ export async function selectPathsForAnalysis(opts: {
   files: Array<{ path: string; content: string }>;
   maxFiles: number;
   embedModel?: string;
+  selectionModel?: string;
 }): Promise<{ paths: string[]; snippets: CodeSnippet[]; source: ContextSource }> {
   const assembled = await assembleContext({
     query: opts.query,
@@ -75,6 +78,7 @@ export async function selectPathsForAnalysis(opts: {
     files: opts.files,
     maxFiles: opts.maxFiles,
     embedModel: opts.embedModel,
+    selectionModel: opts.selectionModel,
   });
   return {
     paths: assembled.selectedPaths,

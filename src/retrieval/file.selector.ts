@@ -1,3 +1,4 @@
+import { decideLayaBatch } from "../ai/decisions";
 import { FILE_PICK_MAX, LAYA_FILE_BATCH_LIMIT } from "../config/deployment";
 import { DEFAULT_ROUTING_CONFIG } from "../config/routing";
 import type { AiClefQuestion, AiProvider, LocalDecisionConfig } from "../ai/types";
@@ -84,12 +85,10 @@ export interface PickFilesResult {
 async function pickFilesByLaya(opts: {
   ai: AiProvider;
   repoMap: string[];
-  query: string;
   limit: number;
   local: LocalDecisionConfig;
 }): Promise<PickFilesResult> {
   const paths = opts.repoMap.slice(0, LAYA_FILE_BATCH_LIMIT);
-  const url = `${opts.local.url.replace(/\/+$/, "")}/v1/systemone/batch`;
   const question: Record<string, AiClefQuestion> = {
     needed: {
       type: "noul",
@@ -98,19 +97,10 @@ async function pickFilesByLaya(opts: {
     },
   };
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: opts.local.model,
-        states: paths,
-        questions: { needed: { type: "noul", instructions: question.needed.instructions } },
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return { picked: [], needsFallback: true };
-    const data = (await res.json()) as { answers?: unknown };
-    const scored = adaptBatchAnswers(data.answers, paths);
+    const answers = opts.ai.decideBatch
+      ? await opts.ai.decideBatch(paths, question, opts.local)
+      : await decideLayaBatch(opts.local, paths, question);
+    const scored = adaptBatchAnswers(answers, paths);
     const picked = paths
       .map((path) => ({ path, score: scored.get(path) ?? 0 }))
       .filter((row) => row.score > 0.5)
@@ -139,6 +129,7 @@ export async function pickFilesByLuna(opts: {
   repoMap: string[];
   query: string;
   maxFiles?: number;
+  model?: string;
   /** ローカル Laya を使う設定（fileSelection=true のときだけ有効）。 */
   local?: LocalDecisionConfig & { fileSelection: boolean };
 }): Promise<PickFilesResult> {
@@ -151,7 +142,6 @@ export async function pickFilesByLuna(opts: {
     const local = await pickFilesByLaya({
       ai: opts.ai,
       repoMap: opts.repoMap,
-      query: opts.query,
       limit,
       local: opts.local,
     });
@@ -162,7 +152,7 @@ export async function pickFilesByLuna(opts: {
   let raw: string;
   try {
     raw = await opts.ai.complete({
-      model: DEFAULT_ROUTING_CONFIG.efficiencyModel,
+      model: opts.model ?? DEFAULT_ROUTING_CONFIG.efficiencyModel,
       system: PICK_SYSTEM,
       prompt: `Repository files:\n${listed}\n\nTask:\n${opts.query}\n\nUp to ${limit} file paths, most important first:`,
       maxTokens: 64 * limit,

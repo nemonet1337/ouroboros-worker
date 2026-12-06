@@ -1,6 +1,6 @@
 import { Hono, type Context, type Next } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import type { Ports } from "../context";
+import type { DeployTarget, Ports } from "../context";
 import type { AiModelInfo } from "../ai/types";
 import type { HealingConfig } from "../config/healing.config";
 import { DEFAULT_EMBEDDING_MODEL, DEFAULT_TEXT_MODEL } from "../config/deployment";
@@ -33,6 +33,9 @@ import {
   DEFAULT_APP_SETTINGS,
   getRoutingConfig,
   getSelectedRepo,
+  parseRepositoryUrl,
+  repositoryUrl,
+  type SelectedRepo,
   setRoutingConfig,
 } from "../config/settings.keys";
 import { DEFAULT_ROUTING_CONFIG } from "../config/routing";
@@ -77,6 +80,8 @@ export interface ApiDeps {
   cookieSecure?: boolean;
   registrationEnabled?: boolean;
   githubTokenSet?: boolean;
+  currentRepo?: SelectedRepo;
+  deployTarget?: DeployTarget;
   /** AI プロバイダーキーの設定有無（値は含まない）。未指定なら全て未設定扱い。 */
   aiKeys?: AiKeyStatus;
   startedAt?: string;
@@ -110,7 +115,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   const runs = new HealingRunRepository(ports.db);
   const settingsRepo = new SettingsRepository(ports.db);
   const codeSessions = new CodeSessionRepository(ports.db);
-  const codeManager = new CodeSessionManager(ports.db, ports.runner);
+  const codeManager = new CodeSessionManager(ports.db, ports.runner, deps.currentRepo);
 
   // ── Unified error handling ─────────────────────────────────────────────────
   app.onError((err, c) => {
@@ -154,8 +159,8 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   };
 
   const makeProposalManager = () => {
-    const repoUrl = `https://github.com/${deps.config.vcs.owner}/${deps.config.vcs.repo}`;
-    return new ProposalManager(ports.ai, ports.db, ports.vcs, repoUrl);
+    const repoUrl = repositoryUrl(deps.currentRepo ?? deps.config.vcs);
+    return new ProposalManager(ports.ai, ports.db, ports.vcs, repoUrl, deps.config.vcs.baseBranch);
   };
   const requireAdmin = async (c: Context<Env>, next: Next) => {
     const identity = c.get("identity");
@@ -176,13 +181,13 @@ export function createApi(deps: ApiDeps): Hono<Env> {
 
   // ── Meta ─────────────────────────────────────────────────────────────────
   // Node 24 + node:http のローカル実行。外部 AI プロバイダを REST で呼ぶ。
-  app.get("/health", (c) => c.json({ ok: true, db: ports.db.dialect, runtime: "node" }));
+  app.get("/health", (c) => c.json({ ok: true, db: ports.db.dialect, runtime: deps.deployTarget ?? "node" }));
   app.get("/version", (c) =>
     c.json({
       name: "ouroboros",
       version: "2.0.0",
       apiVersion: API_VERSION,
-      deployTarget: "node",
+      deployTarget: deps.deployTarget ?? "node",
       startedAt: deps.startedAt ?? null,
     })
   );
@@ -220,7 +225,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     try {
       const user = await auth.register(email, password);
       const { sessionId } = await auth.login(email, password);
-      setSession(c, sessionId);
+      setSession(c, sessionId, deps.cookieSecure);
       if (c.req.header("HX-Request")) {
         c.header("HX-Redirect", "/");
         return c.html("");
@@ -247,7 +252,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
 
     try {
       const { user, sessionId } = await auth.login(email, password);
-      setSession(c, sessionId);
+      setSession(c, sessionId, deps.cookieSecure);
       if (c.req.header("HX-Request")) {
         c.header("HX-Redirect", next);
         return c.html("");
@@ -306,7 +311,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
       await log.error("model discovery failed", { reason: (err as Error).message });
       return c.json({ error: { code: "model_discovery_failed", message: (err as Error).message } }, 502);
     }
-    return c.json({ deployTarget: "node", provider, models });
+    return c.json({ deployTarget: deps.deployTarget ?? "node", provider, models });
   });
 
   // ── Settings (weights/thresholds/schedule/registration) ──────
@@ -336,9 +341,10 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   app.get("/settings/model", requireAuth(), async (c) => {
     const user = c.get("identity")!.user;
     const model = await auth.getModel(user.id);
+    const routing = await getRoutingConfig(settingsRepo);
     return c.json({
       model: model,
-      effectiveModel: model ?? DEFAULT_TEXT_MODEL,
+      effectiveModel: model ?? routing.efficiencyModel,
       isDefault: model === null,
     });
   });
@@ -354,10 +360,11 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   app.get("/settings/models", requireAuth(), async (c) => {
     const user = c.get("identity")!.user;
     const model = await auth.getModel(user.id);
+    const routing = await getRoutingConfig(settingsRepo);
     return c.json({
       model,
-      effectiveModel: model ?? DEFAULT_TEXT_MODEL,
-      routing: await getRoutingConfig(settingsRepo),
+      effectiveModel: model ?? routing.efficiencyModel,
+      routing,
       defaults: { model: DEFAULT_TEXT_MODEL, embeddingModel: DEFAULT_EMBEDDING_MODEL },
     });
   });
@@ -408,9 +415,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     return c.json({ ok: true, routing: saved });
   });
 
-  // ── ローカル Laya の接続テスト（管理者のみ） ──
-  // questions 無しで POST /v1/systemone に投げ、400 が返れば生存。
-  // 接続エラー（refused / timeout）なら死亡として報告する。
+  // ローカル Laya を実際の判定経路と同じ資格情報で確認する。
   app.post("/settings/decision-test", requireAdmin, async (c) => {
     const contentType = c.req.header("content-type") ?? "";
     let url = DEFAULT_ROUTING_CONFIG.localDecisionUrl;
@@ -426,33 +431,17 @@ export function createApi(deps: ApiDeps): Hono<Env> {
       if (typeof rawUrl === "string" && rawUrl) url = rawUrl;
       if (typeof rawModel === "string" && rawModel) model = rawModel;
     }
-    const target = `${url.replace(/\/+$/, "")}/v1/systemone`;
+    const hx = c.req.header("HX-Request");
     try {
-      const res = await fetch(target, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, state: "ping" }),
-        signal: AbortSignal.timeout(5000),
-      });
-      // 400 は questions 未指定なので正常応答（生存）
-      const alive = res.status === 400 || res.ok;
-      const body = alive
-        ? `<span class="text-success">接続できました（HTTP ${res.status}）。</span>`
-        : `<span class="text-error">Laya が HTTP ${res.status} を返しました。</span>`;
-      if (c.req.header("HX-Request")) {
-        return c.html(
-          `${body}<script>window.setTimeout(()=>{const el=document.getElementById('laya-test-result');if(el)el.textContent=''},8000)</script>`
-        );
-      }
-      return c.json({ ok: alive, status: res.status, url: target });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      if (c.req.header("HX-Request")) {
-        return c.html(
-          `<span class="text-error">接続できません: ${reason}</span><script>window.setTimeout(()=>{const el=document.getElementById('laya-test-result');if(el)el.textContent=''},8000)</script>`
-        );
-      }
-      return c.json({ ok: false, error: reason, url: target }, 200);
+      if (!ports.ai.decide) throw new Error("Decision backend is unavailable");
+      await ports.ai.decide({
+        state: "Connection test",
+        questions: { test: { type: "noul", instructions: "Is this a connection test?" } },
+      }, { url, model });
+      return hx ? c.html('<span class="text-success">接続できました。</span>') : c.json({ ok: true });
+    } catch {
+      const message = "Laya に接続できません。URL、モデル、Decision Model API Key を確認してください。";
+      return hx ? c.html(`<span class="text-error">${message}</span>`) : c.json({ ok: false, error: message });
     }
   });
 
@@ -559,19 +548,23 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   app.post("/code/sessions", requireAuth(), requireFlag(FLAGS.CODE_NEEDS_FIX, true), validateBody(codeSessionCreateSchema), async (c) => {
     const userId = c.get("identity")!.user.id;
     const body = c.get("body") as { repoUrl?: string; branch?: string; baseBranch?: string; title: string; instruction: string };
-    let repoUrl = body.repoUrl;
-    if (!repoUrl) {
-      const selected = await getSelectedRepo(settingsRepo);
-      if (!selected) {
-        return c.json({ error: { code: "no_repo_selected", message: "no repository selected; set one in the dashboard" } }, 400);
-      }
-      repoUrl = `https://github.com/${selected.owner}/${selected.repo}`;
+    const selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo);
+    const configured = selected ? repositoryUrl(selected) : "";
+    const requested = body.repoUrl ? parseRepositoryUrl(body.repoUrl) : null;
+    if (deps.currentRepo && body.repoUrl &&
+        (!requested || repositoryUrl(requested).toLowerCase() !== configured.toLowerCase())) {
+      return c.json({ error: { code: "invalid_repo", message: "Use the selected repository" } }, 400);
     }
+    const repoUrl = configured || (deps.currentRepo ? "" : body.repoUrl ?? "");
+    if (!repoUrl) {
+      return c.json({ error: { code: "no_repo_selected", message: "no repository selected; set one in the dashboard" } }, 400);
+    }
+    const defaultBranch = selected?.defaultBranch ?? "main";
     const id = await codeManager.create({
       userId,
       repoUrl,
-      branch: body.branch ?? "main",
-      baseBranch: body.baseBranch ?? "main",
+      branch: body.branch ?? defaultBranch,
+      baseBranch: body.baseBranch ?? defaultBranch,
       title: body.title,
       instruction: body.instruction,
     });
@@ -589,6 +582,9 @@ export function createApi(deps: ApiDeps): Hono<Env> {
       const sessionId = c.req.param("id")!;
       const row = await codeManager.get(sessionId, userId);
       if (!row) return c.json({ error: { code: "not_found", message: "session not found" } }, 404);
+      if (deps.currentRepo && row.repo_url.toLowerCase() !== repositoryUrl(deps.currentRepo).toLowerCase()) {
+        return c.json({ error: { code: "repo_changed", message: "The repository selection has changed" } }, 409);
+      }
       if (row.status !== "ready" && row.status !== "failed") {
         return c.json({ error: { code: "invalid_status", message: `cannot generate from status: ${row.status}` } }, 400);
       }
@@ -601,7 +597,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
         id: newId(),
         type: "codegen.requested",
         userId,
-        payload: { sessionId },
+        payload: { sessionId, model: c.get("identity")?.user.model ?? undefined },
         enqueuedAt: Date.now(),
       });
       return c.json({ ok: true, status: "generating" }, 202);

@@ -1,9 +1,22 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { providerOfModel, type ProviderName } from "./config/deployment";
 import type { GuiEvent } from "./core/events";
 
 export interface AppConfig {
   githubToken: string;
+  apiKey?: string;
+  apiEndpoint?: ProviderName;
+  apiBaseUrl?: string;
+  decisionModelKey?: string;
+  oauth?: {
+    origin?: string;
+    encryptionKey?: string;
+    githubClientId?: string;
+    githubClientSecret?: string;
+    gitlabClientId?: string;
+    gitlabClientSecret?: string;
+  };
   openaiKey?: string;
   anthropicKey?: string;
   xaiKey?: string;
@@ -36,6 +49,16 @@ export interface CloudflareBindings {
   ACCESS_AUD?: string;
   ACCESS_ALLOWED_EMAIL?: string;
   GITHUB_TOKEN?: string;
+  API_KEY?: string;
+  API_ENDPOINT?: string;
+  API_BASE_URL?: string;
+  DECISION_MODEL_API_KEY?: string;
+  OAUTH_PUBLIC_ORIGIN?: string;
+  OAUTH_ENCRYPTION_KEY?: string;
+  GITHUB_OAUTH_CLIENT_ID?: string;
+  GITHUB_OAUTH_CLIENT_SECRET?: string;
+  GITLAB_OAUTH_CLIENT_ID?: string;
+  GITLAB_OAUTH_CLIENT_SECRET?: string;
   OPENAI_API_KEY?: string;
   ANTHROPIC_API_KEY?: string;
   XAI_API_KEY?: string;
@@ -52,12 +75,7 @@ export interface CloudflareBindings {
  */
 export function configFromBindings(env: CloudflareBindings): AppConfig {
   return {
-    githubToken: env.GITHUB_TOKEN ?? "",
-    openaiKey: env.OPENAI_API_KEY,
-    anthropicKey: env.ANTHROPIC_API_KEY,
-    xaiKey: env.XAI_API_KEY,
-    openrouterKey: env.OPENROUTER_API_KEY,
-    layaKey: env.LAYA_API_KEY,
+    ...credentials(env, false),
     port: 0,
     dbPath: "",
     dataDir: "",
@@ -75,22 +93,12 @@ export function loadConfig(): AppConfig {
     // .env が無い場合は無視
   }
 
-  const githubToken = process.env.GITHUB_TOKEN?.trim();
-  const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim();
-  const xaiKey = process.env.XAI_API_KEY?.trim();
-  const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
-  const layaKey = process.env.LAYA_API_KEY?.trim();
-
-  const aiKeysPresent = [openaiKey, anthropicKey, xaiKey, openrouterKey].some((k) => k && k.length > 0);
-
-  if (!githubToken) {
-    throw new Error("GITHUB_TOKEN is required. Set it in .env");
+  const auth = credentials(process.env, true);
+  if (!auth.githubToken && !auth.oauth?.githubClientId && !auth.oauth?.gitlabClientId) {
+    throw new Error("GITHUB_TOKEN is required unless GitHub or GitLab OAuth is configured");
   }
-  if (!aiKeysPresent) {
-    throw new Error(
-      "At least one AI API key is required: OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OPENROUTER_API_KEY"
-    );
+  if (![auth.apiKey, auth.openaiKey, auth.anthropicKey, auth.xaiKey, auth.openrouterKey].some(Boolean)) {
+    throw new Error("API_KEY is required (legacy OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OPENROUTER_API_KEY are also accepted)");
   }
 
   const port = Number(process.env.PORT ?? 3000);
@@ -108,12 +116,7 @@ export function loadConfig(): AppConfig {
   const startedAt = new Date().toISOString();
 
   return {
-    githubToken,
-    openaiKey,
-    anthropicKey,
-    xaiKey,
-    openrouterKey,
-    layaKey,
+    ...auth,
     port,
     dbPath,
     dataDir: resolve(dataDir),
@@ -121,5 +124,52 @@ export function loadConfig(): AppConfig {
     rqliteUrl,
     registrationEnabled,
     startedAt,
+  };
+}
+
+function credentials(env: Partial<Record<keyof CloudflareBindings, unknown>>, node: boolean) {
+  const value = (key: keyof CloudflareBindings) => {
+    const raw = env[key];
+    return typeof raw === "string" ? raw.trim() || undefined : undefined;
+  };
+  const apiKey = value("API_KEY");
+  const endpoint = value("API_ENDPOINT")?.toLowerCase() ?? "openai";
+  const apiEndpoint = apiKey ? providerOfModel(endpoint) ?? undefined : undefined;
+  if (apiKey && (!apiEndpoint || apiEndpoint !== endpoint)) {
+    throw new Error("Invalid API_ENDPOINT");
+  }
+  let apiBaseUrl: string | undefined;
+  if (apiEndpoint === "custom") {
+    try {
+      const url = new URL(value("API_BASE_URL") ?? "");
+      const local = node && url.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+      if ((!local && url.protocol !== "https:") || url.username || url.password || url.search || url.hash) {
+        throw new Error();
+      }
+      apiBaseUrl = url.href.replace(/\/+$/, "");
+    } catch {
+      throw new Error("API_BASE_URL must be a valid HTTPS URL or a Node.js loopback HTTP URL");
+    }
+  }
+  return {
+    githubToken: value("GITHUB_TOKEN") ?? "",
+    apiKey,
+    apiEndpoint,
+    apiBaseUrl,
+    decisionModelKey: value("DECISION_MODEL_API_KEY"),
+    openaiKey: apiKey ? undefined : value("OPENAI_API_KEY"),
+    anthropicKey: apiKey ? undefined : value("ANTHROPIC_API_KEY"),
+    xaiKey: apiKey ? undefined : value("XAI_API_KEY"),
+    openrouterKey: apiKey ? undefined : value("OPENROUTER_API_KEY"),
+    layaKey: value("LAYA_API_KEY"),
+    oauth: {
+      origin: value("OAUTH_PUBLIC_ORIGIN"),
+      encryptionKey: value("OAUTH_ENCRYPTION_KEY"),
+      githubClientId: value("GITHUB_OAUTH_CLIENT_ID"),
+      githubClientSecret: value("GITHUB_OAUTH_CLIENT_SECRET"),
+      gitlabClientId: value("GITLAB_OAUTH_CLIENT_ID"),
+      gitlabClientSecret: value("GITLAB_OAUTH_CLIENT_SECRET"),
+    },
   };
 }

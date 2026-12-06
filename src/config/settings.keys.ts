@@ -6,6 +6,7 @@
  * - routing_config  : 難易度判定によるモデル階層ルーティングの設定
  */
 import { DEFAULT_ROUTING_CONFIG, parseRoutingConfig, type RoutingConfig } from "./routing";
+import type { GitProvider } from "../auth/repository-oauth";
 import type { SettingsRepository } from "../db/repositories";
 
 export const SELECTED_REPO_KEY = "selected_repo";
@@ -23,6 +24,9 @@ export const DEFAULT_APP_SETTINGS = {
 export interface SelectedRepo {
   owner: string;
   repo: string;
+  provider?: GitProvider;
+  auth?: "oauth" | "token";
+  defaultBranch?: string;
 }
 
 /** "owner/name" 形式の選択リポジトリを読む。未設定・不正な場合は null。 */
@@ -33,19 +37,42 @@ export async function getSelectedRepo(settings: SettingsRepository): Promise<Sel
 
 export function parseSelectedRepo(raw: string | undefined | null): SelectedRepo | null {
   if (!raw) return null;
-  const parts = raw.split("/");
-  if (parts.length !== 2) return null;
-  const [owner, repo] = parts.map((s) => s.trim());
-  if (!owner || !repo) return null;
-  return { owner, repo };
+  if (raw.startsWith("{")) {
+    try {
+      const value = JSON.parse(raw) as SelectedRepo;
+      const { provider, auth, defaultBranch } = value;
+      if (provider !== "gitlab" && provider !== "github") return null;
+      if (auth !== "oauth" && (auth !== "token" || provider !== "github")) return null;
+      const repo = parseRepoPath(`${value.owner}/${value.repo}`, provider);
+      return repo ? { ...repo, provider, auth, defaultBranch } : null;
+    } catch {
+      return null;
+    }
+  }
+  return parseRepoPath(raw, "github");
 }
 
-/** "owner/name" を検証して保存する。 */
-export async function setSelectedRepo(settings: SettingsRepository, ownerRepo: string): Promise<SelectedRepo> {
-  const parsed = parseSelectedRepo(ownerRepo);
-  if (!parsed) throw new Error("リポジトリは owner/name 形式で指定してください");
-  await settings.set(SELECTED_REPO_KEY, `${parsed.owner}/${parsed.repo}`);
-  return parsed;
+export function parseRepoPath(path: string, provider: GitProvider): SelectedRepo | null {
+  const parts = path.trim().split("/");
+  if (parts.length < 2 || (provider === "github" && parts.length !== 2)) return null;
+  if (parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return null;
+  return { owner: parts.slice(0, -1).join("/"), repo: parts[parts.length - 1] };
+}
+
+export function repositoryUrl(repo: SelectedRepo): string {
+  return repo.owner && repo.repo ? `https://${repo.provider ?? "github"}.com/${repo.owner}/${repo.repo}` : "";
+}
+
+export function parseRepositoryUrl(value: string): SelectedRepo | null {
+  const match = /^https:\/\/(github|gitlab)\.com\/([^?#]+?)\/?$/i.exec(value);
+  if (!match) return null;
+  const provider = match[1].toLowerCase() as GitProvider;
+  const repo = parseRepoPath(match[2], provider);
+  return repo ? { ...repo, provider } : null;
+}
+
+export async function setSelectedRepo(settings: SettingsRepository, repo: SelectedRepo): Promise<void> {
+  await settings.set(SELECTED_REPO_KEY, JSON.stringify(repo));
 }
 
 /** 機能トグルの JSON を読む。不正な場合は空オブジェクト。 */

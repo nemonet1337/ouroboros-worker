@@ -1,6 +1,7 @@
+import { getRoutingConfig } from "../config/settings.keys";
+import { SettingsRepository } from "../db/repositories";
 import type { WorkerContext } from "../context";
 import { HealingRunRepository, InspectionRepository } from "../db/repositories";
-import type { GitHubProvider } from "../core/vcs";
 import { InspectionEngine } from "../inspection/inspection.engine";
 import { defaultInspectionConfig } from "../config/inspection.config";
 import { detectLanguage, MAX_ANALYSIS_FILES } from "../inspection/pipeline";
@@ -42,7 +43,7 @@ export async function inspectHealingRun(
   if (!run) throw new Error("run not found");
   const userId = run.user_id || "cron";
   const model = await ctx.auth.resolveModel(run.user_id);
-  const vcs = ctx.ports.vcs as unknown as GitHubProvider;
+  const vcs = ctx.ports.vcs;
 
   let files: Array<{ path: string; content: string }> = [];
   const query = instruction?.trim() || ANALYSIS_QUERY;
@@ -50,11 +51,14 @@ export async function inspectHealingRun(
     try {
       const repo = await vcs.getRepoFiles(MAX_ANALYSIS_FILES * 4);
       const byPath = new Map(repo.map((f) => [f.path, f.content]));
+      const routing = await getRoutingConfig(new SettingsRepository(ctx.ports.db));
       const selected = await selectPathsForAnalysis({
         query,
         ai: ctx.ports.ai,
         files: repo,
         maxFiles: MAX_ANALYSIS_FILES,
+        embedModel: routing.embedModel,
+        selectionModel: routing.efficiencyModel,
       });
       for (const path of selected.paths) {
         const content = byPath.get(path);

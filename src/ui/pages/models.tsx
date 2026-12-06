@@ -6,6 +6,7 @@ import {
   isDecisionModel,
   isEmbeddingTask,
   isTextGenerationTask,
+  providerOfModel,
 } from "../../config/deployment";
 import { DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "../../config/routing";
 import { Layout } from "../layout";
@@ -18,6 +19,7 @@ interface ModelsPageProps {
   selectedModel?: string | null;
   defaultModel?: string;
   routing?: RoutingConfig;
+  apiEndpoint?: string;
 }
 
 /** decision モデルは生成できないため、候補から除外する。 */
@@ -96,9 +98,14 @@ export const ModelsPage: FC<ModelsPageProps> = ({
   selectedModel = null,
   defaultModel = DEFAULT_TEXT_MODEL,
   routing = DEFAULT_ROUTING_CONFIG,
+  apiEndpoint,
 }) => {
   const isAdmin = user?.role === "admin";
   const { text, embedding } = splitModels(models);
+  const selectionNeedsUpdate = apiEndpoint && [
+    selectedModel, routing.efficiencyModel, routing.performanceModel,
+    apiEndpoint === "anthropic" ? null : routing.embedModel,
+  ].some((model) => model && providerOfModel(model) !== apiEndpoint);
   const preview =
     models.find((m) => m.value === (selectedModel || routing.efficiencyModel)) ??
     models.find((m) => m.value === routing.embedModel) ??
@@ -137,6 +144,11 @@ export const ModelsPage: FC<ModelsPageProps> = ({
         ))}
       </datalist>
 
+      {selectionNeedsUpdate && (
+        <div class="alert alert-warning mb-4" role="status">
+          接続先は {apiEndpoint} です。この接続先で使えるモデルを選び直してください。
+        </div>
+      )}
       <div class="mb-8">
         <h1 class="text-3xl font-extrabold tracking-tight text-base-content">モデル設定</h1>
         <p class="text-sm opacity-60 mt-1">

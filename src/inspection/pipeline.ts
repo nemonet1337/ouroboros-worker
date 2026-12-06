@@ -1,3 +1,5 @@
+import { getRoutingConfig } from "../config/settings.keys";
+import { SettingsRepository } from "../db/repositories";
 /**
  * 選択リポジトリの非同期コード解析パイプライン。
  */
@@ -5,7 +7,6 @@ import type { WorkerContext } from "../context";
 import type { Logger } from "../core/logger";
 import { InspectionRepository } from "../db/repositories";
 import { selectPathsForAnalysis } from "../code/context.assembler";
-import type { GitHubProvider } from "../core/vcs";
 import { InspectionEngine } from "../inspection/inspection.engine";
 import { defaultInspectionConfig } from "../config/inspection.config";
 import { DEFAULT_TEXT_MODEL } from "../config/deployment";
@@ -73,7 +74,7 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
   try {
     if (await isCanceled()) return;
 
-    const vcs = ctx.ports.vcs as unknown as GitHubProvider;
+    const vcs = ctx.ports.vcs;
     const query = instruction.trim() || "コード全体の品質・セキュリティ・パフォーマンス上の問題";
 
     // 1. selecting — Luna に関連ファイルを選んでもらう
@@ -81,13 +82,16 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
 
     let files: Array<{ path: string; content: string }> = [];
     try {
-      const repo = await vcs.getRepoFiles(MAX_ANALYSIS_FILES * 8);
+      const repo = await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES * 8) ?? [];
       const byPath = new Map(repo.map((f) => [f.path, f.content]));
+      const routing = await getRoutingConfig(new SettingsRepository(ctx.ports.db));
       const selected = await selectPathsForAnalysis({
         query,
         ai: ctx.ports.ai,
         files: repo,
         maxFiles: MAX_ANALYSIS_FILES,
+        embedModel: routing.embedModel,
+        selectionModel: routing.efficiencyModel,
       });
       for (const path of selected.paths) {
         const content = byPath.get(path);
@@ -109,7 +113,7 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
     }
 
     if (files.length === 0) {
-      files = (await vcs.getRepoFiles(MAX_ANALYSIS_FILES)).slice(0, MAX_ANALYSIS_FILES);
+      files = (await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES) ?? []).slice(0, MAX_ANALYSIS_FILES);
     }
 
     if (await isCanceled()) return;

@@ -19,7 +19,8 @@ function loadTailwindCss(): string {
 
 /** node:http のリクエストを Hono の fetch に渡せる Request へ変換する。 */
 function toRequest(req: IncomingMessage): Request {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+  const path = (req.url ?? "/").replace(/^\/+/, "/");
+  const url = new URL(path, `http://${req.headers.host ?? "127.0.0.1"}`);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (typeof value === "string") headers.set(key, value);
@@ -45,12 +46,13 @@ function toRequest(req: IncomingMessage): Request {
 async function main(): Promise<void> {
   const config = loadConfig();
   const ctx = await buildContext(config);
-  const app = await buildApp(config, ctx, loadTailwindCss());
+  const css = loadTailwindCss();
 
   const server = createServer((req, res) => {
     void (async () => {
       let response: Response;
       try {
+        const app = await buildApp(config, await ctx.withRepository?.() ?? ctx, css);
         response = await app.fetch(toRequest(req));
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);

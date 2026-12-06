@@ -135,35 +135,62 @@ export function normalizeAnswers(
 }
 
 /**
- * OpenAI Decisions API（限定プレビュー。モデルは `gpt-6-luna` のみ）。
+ * OpenAI Decisions API（モデルは `gpt-6-luna` のみ）。
  */
 export async function decideOpenAI(
   model: string,
   req: AiDecisionRequest,
   apiKey: string
 ): Promise<AiDecisionResult> {
-  const questions = Object.entries(req.questions).map(([name, q]) => ({
-    name,
-    ...toWireQuestions({ [name]: q })[name],
-  }));
+  if (model !== "openai/gpt-6-luna") throw new Error("OpenAI Decisions requires gpt-6-luna");
+  const questions = Object.entries(req.questions).map(([name, question]) => {
+    const common = { name, instructions: question.instructions };
+    if (question.type === "score") {
+      const levels = Object.entries(question.rubric ?? {})
+        .sort(([left], [right]) => Number(left) - Number(right))
+        .map(([label, description]) => ({ label, description }));
+      return { ...common, type: "score", levels };
+    }
+    if (question.type === "choice") {
+      const choices = Object.entries(question.criteria ?? {})
+        .map(([value, description]) => ({ value, description }));
+      return { ...common, type: "choice", choices };
+    }
+    return { ...common, type: "predicate" };
+  });
   const res = await fetch("https://api.openai.com/v1/decisions", {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
+    signal: AbortSignal.timeout(15_000),
     body: JSON.stringify({
-      model,
+      model: "gpt-6-luna",
       input: clampString(req.state, REMOTE_STATE_LIMIT),
       questions,
     }),
   });
   if (!res.ok) {
-    throw new Error(`openai decisions failed: ${res.status} ${await res.text().catch(() => "")}`);
+    throw new Error(`openai decisions failed: ${res.status}`);
   }
   const data = (await res.json()) as { answers?: unknown } | null;
-  const answers = adaptAnswers(data && data.answers, Object.keys(req.questions));
-  return { answers: normalizeAnswers(answers, req.questions) };
+  const answers = adaptAnswers(data?.answers, Object.keys(req.questions));
+  for (const [name, answer] of Object.entries(answers)) {
+    if (!answer || typeof answer !== "object") continue;
+    const value = answer as { type?: string; score?: number; probabilities?: Array<{ value: number; probability: number }> };
+    if (value.type === "refusal") {
+      delete answers[name];
+    } else if (req.questions[name]?.type === "score" && typeof value.score === "number") {
+      // Decisions scores are weighted over zero-based level indices.
+      const probabilities = Array.isArray(value.probabilities)
+        ? Object.fromEntries(value.probabilities.map(({ value: index, probability }) => [index + 1, probability]))
+        : undefined;
+      answers[name] = { ...value, score: value.score + 1, ...(probabilities ? { probabilities } : {}) };
+    }
+  }
+  return { answers };
 }
 
 /**
@@ -176,6 +203,8 @@ export async function decideOpenRouter(
 ): Promise<AiDecisionResult> {
   const res = await fetch("https://openrouter.ai/api/alpha/decisions", {
     method: "POST",
+    signal: AbortSignal.timeout(15_000),
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
@@ -187,7 +216,7 @@ export async function decideOpenRouter(
     }),
   });
   if (!res.ok) {
-    throw new Error(`openrouter decisions failed: ${res.status} ${await res.text().catch(() => "")}`);
+    throw new Error(`openrouter decisions failed: ${res.status}`);
   }
   const data = (await res.json()) as { answers?: unknown } | null;
   const answers = adaptAnswers(data && data.answers, Object.keys(req.questions));
@@ -208,6 +237,7 @@ export async function decideLaya(
   const res = await fetch(url, {
     method: "POST",
     headers,
+    redirect: "error",
     body: JSON.stringify({
       model: cfg.model,
       state: clampString(req.state, LAYA_STATE_LIMIT),
@@ -216,9 +246,30 @@ export async function decideLaya(
     signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) {
-    throw new Error(`laya decision failed: ${res.status} ${await res.text().catch(() => "")}`);
+    throw new Error(`laya decision failed: ${res.status}`);
   }
   const data = (await res.json()) as { answers?: unknown } | null;
   const answers = adaptAnswers(data && data.answers, Object.keys(req.questions));
   return { answers: normalizeAnswers(answers, req.questions) };
+}
+
+export async function decideLayaBatch(
+  cfg: LocalDecisionConfig,
+  states: string[],
+  questions: AiDecisionRequest["questions"],
+  apiKey?: string,
+): Promise<unknown> {
+  const url = `${cfg.url.replace(/\/+$/, "")}/v1/systemone/batch`;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: cfg.model, states, questions: toWireQuestions(questions) }),
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) return undefined;
+  const data = await res.json() as { answers?: unknown };
+  return data.answers;
 }

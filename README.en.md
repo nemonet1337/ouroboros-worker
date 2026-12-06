@@ -15,10 +15,8 @@ platform adapters under `src/adapters/` differ.
 - **Cloudflare**: D1 + Queues + static assets. The same `LlmGateway` drives the AI
   (`fetch` works on Workers).
 
-> **AI gateway:** model ids use the **`provider/model`** form (for example
-> `openai/gpt-6-luna`). Keys live only in `.env` (Node) or Worker secrets (Cloudflare);
-> the GUI reports whether a key is set but never its value. Startup requires
-> `GITHUB_TOKEN` plus at least one AI key.
+> **AI gateway:** configure one generation key with `API_KEY` and choose its provider with
+> `API_ENDPOINT`. Connect a repository through GitHub or GitLab OAuth or use `GITHUB_TOKEN`.
 
 ---
 
@@ -33,7 +31,7 @@ src/
 │   ├── memory.queue.ts       QueueAdapter (serial queue)  ← Node only
 │   ├── cf.queue.ts           QueueAdapter (CF Queues)     ← Cloudflare only
 │   ├── memory.ratelimiter.ts RateLimiter (fixed window)   ← shared
-│   └── ai/       LlmGateway (4 providers) and decisions (Decisions API / Laya)
+│   └── ai/       LlmGateway (provider presets and custom endpoints) and decisions (Decisions API / Laya)
 ├── analytics/     AI usage accumulator and cost estimator
 ├── analyzers/     AI analysis engine (finding grouping, risk scoring)
 ├── auth/          Authentication and session management
@@ -69,12 +67,12 @@ src/
 | `DbAdapter`     | `node:sqlite` (in-process) or `rqlite` (separate container) | D1 (`D1Adapter`)             |
 | `QueueAdapter`  | In-memory serial queue (`MemoryQueue`) | CF Queues (`CfQueueAdapter`) |
 | `AiProvider`    | `LlmGateway` (OpenAI / Anthropic / xAI / OpenRouter) | the same `LlmGateway` |
-| `VcsProvider`   | GitHub (fetch)                      | GitHub (fetch)               |
-| `HealingRunner` | `RepoRunner` (in-process, GitHub REST API) | the same `RepoRunner` |
+| `VcsProvider`   | GitHub / GitLab (fetch)             | GitHub / GitLab (fetch)               |
+| `HealingRunner` | `RepoRunner` (in-process, GitHub / GitLab REST APIs) | the same `RepoRunner` |
 | `RateLimiter`   | Fixed window in-memory (`MemoryRateLimiter`) | the same (isolate-scoped approximation) |
 
 Note: scan, fix, commit, and PR creation run **in-process / in-isolate via `RepoRunner`**
-using the GitHub REST API. The healing lifecycle is driven by `HealingLifecycle`
+using the GitHub or GitLab REST API. The healing lifecycle is driven by `HealingLifecycle`
 (serial). Cancelling sets `healing_runs.status = "canceled"` via
 `POST /healing/:runId/cancel`, and each step checks it before starting.
 
@@ -92,23 +90,51 @@ npm run dev                 # build:css + tsx src/server.ts
 npm start                   # tsx src/server.ts
 ```
 
-Required `.env` entries:
+#### AI credentials
 
-| Key | Required | Purpose |
-| --- | --- | --- |
-| `GITHUB_TOKEN` | yes | PR / Issue creation. `owner/repo` is auto-detected from the token when unset |
-| `OPENAI_API_KEY` | one or more | `openai/*` models |
-| `ANTHROPIC_API_KEY` | 〃 | `anthropic/*` models |
-| `XAI_API_KEY` | 〃 | `xai/*` models |
-| `OPENROUTER_API_KEY` | 〃 | `openrouter/*` models |
-| `LAYA_API_KEY` | no | Only when local Laya needs bearer auth |
+| Variable | Usage |
+| --- | --- |
+| `API_KEY` | Key for generation and embeddings |
+| `API_ENDPOINT` | `anthropic`, `openai` (default), `xai`, `openrouter`, or `custom` |
+| `API_BASE_URL` | Required for `custom`. Use an OpenAI-compatible base URL such as `https://models.example.com/v1` |
+| `DECISION_MODEL_API_KEY` | Optional separate key for the configured decision backend |
+
+Keep keys in `.env` on Node or in Worker Secrets. Set `API_ENDPOINT` and
+`API_BASE_URL` as environment variables. When changing providers, choose the models for the new
+endpoint on the Models page. Custom model IDs use `custom/<model>`. Custom URLs use HTTPS.
+Node also accepts HTTP on loopback for local models.
+
+For existing deployments, provider-specific keys continue to work when `API_KEY` is unset:
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, and `OPENROUTER_API_KEY`.
+When migrating, set `API_KEY` and its endpoint together. If Laya requires authentication, move
+`LAYA_API_KEY` to `DECISION_MODEL_API_KEY`. The legacy variable still works for Laya.
+
+OpenAI generation currently uses an API key. OpenAI OAuth on Cloudflare Workers will
+follow approval for remotely hosted ChatGPT plan usage.
+[OpenAI integration guide](https://developers.openai.com/siwc/token-sharing-open-source)
+
+#### GitHub and GitLab repository OAuth
+
+1. Register a GitHub OAuth App or a GitLab.com OAuth application. For GitLab, select the `api` scope
+   and enable **Confidential**. GitHub requests the `repo` scope.
+2. Set `OAUTH_PUBLIC_ORIGIN` to the app origin, for example `https://ouroboros.example.com`.
+   Register the exact callback URL for each provider:
+   - GitHub: `https://ouroboros.example.com/oauth/repositories/github/callback`
+   - GitLab: `https://ouroboros.example.com/oauth/repositories/gitlab/callback`
+3. Set the corresponding `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` or
+   `GITLAB_OAUTH_CLIENT_ID` and `GITLAB_OAUTH_CLIENT_SECRET`. Generate a persistent base64 key
+   with `openssl rand -base64 32` and save it as `OAUTH_ENCRYPTION_KEY`. Keep OAuth client secrets
+   and the encryption key in `.env` or Worker Secrets.
+4. Sign in as an Ouroboros admin, connect the provider on the Admin page, and select the shared
+   repository on the dashboard. Scheduled healing uses the same connection. To retain GitHub
+   token authentication, set `GITHUB_TOKEN` and select **GitHub Token** on the dashboard.
 
 Optional: `PORT` (default 3000), `OURO_DATA_DIR` (default `./data`),
 `OURO_DB_PATH` (default `<dataDir>/ouroboros.sqlite`),
 `OURO_REGISTRATION_ENABLED` (default false). `OURO_DB=rqlite` with
 `OURO_RQLITE_URL=http://127.0.0.1:4001` switches to a networked SQLite (rqlite).
 
-When a required key is missing the process refuses to start and prints why.
+Node startup requires an AI key and at least one configured repository connection method.
 
 ### Admin account
 
@@ -152,7 +178,7 @@ npx wrangler d1 create ouroboros
 scripts/resolve-d1.sh
 #   or: D1_DATABASE_ID=<uuid> scripts/resolve-d1.sh
 
-# 3. Apply migrations (first time only; wrangler applies the .sql files in order)
+# 3. Apply pending migrations before deployment
 npm run d1:migrate
 
 # 4. Create the queues (first time only)
@@ -160,8 +186,8 @@ npx wrangler queues create ouroboros-gui-events
 npx wrangler queues create ouroboros-dlq
 
 # 5. Set secrets
-npx wrangler secret put GITHUB_TOKEN
-npx wrangler secret put OPENAI_API_KEY     # another provider also works
+npx wrangler secret put API_KEY
+# Add DECISION_MODEL_API_KEY if needed and configure repository OAuth or GITHUB_TOKEN.
 
 # 6. Build (build:css) then deploy
 npm run deploy
@@ -209,7 +235,7 @@ on WARP and that disconnecting WARP blocks access even with an existing session.
 
 ### AI models
 
-Model ids are `provider/model`: `openai/*`, `anthropic/*`, `xai/*`, `openrouter/*`.
+Model ids are `provider/model`: `openai/*`, `anthropic/*`, `xai/*`, `openrouter/*`, or `custom/*`.
 OpenRouter-hosted models are double-prefixed: `openrouter/openai/gpt-6-luna`.
 
 `/models` picks three roles (system-wide, shared).
@@ -232,7 +258,7 @@ tier; anything at or above `solThreshold` uses Performance, below it uses Effici
 
 | Backend | Endpoint | Constraints |
 | --- | --- | --- |
-| `remote` (default) | OpenAI Decisions API (`POST /v1/decisions`, model `gpt-6-luna` only, limited preview) or OpenRouter Decisions (`POST /api/alpha/decisions`, `openrouter/typesafe/jev-1.13`) | `anthropic/*` and `xai/*` cannot serve decisions |
+| `remote` (default) | OpenAI Decisions API (`POST /v1/decisions`, model `gpt-6-luna` only) or OpenRouter Decisions (`POST /api/alpha/decisions`, `openrouter/typesafe/jev-1.13`) | `anthropic/*` and `xai/*` cannot serve decisions |
 | `local` | Local laya-serve (`POST {url}/v1/systemone`, Jev-compatible) | Default `http://127.0.0.1:8000`, model `typed-decisions` |
 
 Local Laya setup:

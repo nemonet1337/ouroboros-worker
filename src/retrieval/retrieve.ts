@@ -149,6 +149,7 @@ export async function retrieveContext(opts: {
   targetPaths?: string[];
   /** 埋め込みモデル ID。省略時はプロバイダの既定。 */
   embedModel?: string;
+  selectionModel?: string;
   /** ローカル Laya のファイル選択を使う設定。省略時はテキストモデル経路。 */
   local?: LocalDecisionConfig & { fileSelection: boolean };
 }): Promise<RetrievalResult> {
@@ -163,6 +164,7 @@ export async function retrieveContext(opts: {
     repoMap: fileList,
     query: opts.instruction,
     maxFiles,
+    model: opts.selectionModel,
     ...(opts.local ? { local: opts.local } : {}),
   });
 

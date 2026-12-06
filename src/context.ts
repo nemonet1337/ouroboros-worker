@@ -1,4 +1,6 @@
-import { GitHubProvider } from "./core/vcs";
+import { RepositoryOAuth } from "./auth/repository-oauth";
+import { GitLabProvider } from "./core/gitlab";
+import { GitHubProvider, type RepositoryClient, type RepositoryVcs } from "./core/vcs";
 import { AuthService } from "./auth/service";
 import { Logger } from "./core/logger";
 import { defaultHealingConfig } from "./config/healing.config";
@@ -17,7 +19,7 @@ import type { GuiEvent } from "./core/events";
 import { EventDispatcher } from "./core/dispatch";
 import { UsageAccumulator } from "./core/usage";
 import { SettingsRepository } from "./db/repositories";
-import { getSelectedRepo } from "./config/settings.keys";
+import { getSelectedRepo, type SelectedRepo } from "./config/settings.keys";
 import { RepoRunner } from "./healing/repo.runner";
 
 /** �N���^�[�Q�b�g�B/version �� /models ���񍐂���B */
@@ -56,9 +58,10 @@ export interface WorkerContext {
   /** �N�������iversion �\���p�j�B */
   startedAt: string;
   /** ���݂̑Ώۃ��|�W�g���isettings.selected_repo �D��ŉ����ς݁j�B */
-  currentRepo: { owner: string; repo: string };
-  /** �Ώۃ��|�W�g�������s���ɍ����ւ���ivcs provider �� config.vcs ���~���[�e�[�g�j�B */
-  refreshRepo: (owner: string, repo: string) => void;
+  currentRepo: SelectedRepo;
+  repositoryOAuth?: RepositoryOAuth;
+  repositoryClient?: RepositoryClient;
+  withRepository?: () => Promise<WorkerContext>;
   /** �v���Z�X��~���ɕ��� */
   close(): Promise<void>;
 }
@@ -69,6 +72,10 @@ export interface WorkerContext {
  */
 export function createLlmGateway(config: AppConfig, usage: UsageAccumulator): LlmGateway {
   return new LlmGateway({
+    apiKey: config.apiKey,
+    apiEndpoint: config.apiEndpoint,
+    apiBaseUrl: config.apiBaseUrl,
+    decisionModelKey: config.decisionModelKey,
     openaiKey: config.openaiKey,
     anthropicKey: config.anthropicKey,
     xaiKey: config.xaiKey,
@@ -82,11 +89,11 @@ export function createLlmGateway(config: AppConfig, usage: UsageAccumulator): Ll
 async function resolveCurrentRepo(
   db: DbAdapter,
   githubToken: string
-): Promise<{ owner: string; repo: string }> {
+): Promise<SelectedRepo> {
   const selected = await getSelectedRepo(new SettingsRepository(db)).catch(() => null);
   const resolved =
     selected ?? (githubToken ? await GitHubProvider.resolveRepoFromToken(githubToken) : null);
-  return { owner: resolved?.owner ?? "", repo: resolved?.repo ?? "" };
+  return resolved ?? { owner: "", repo: "" };
 }
 
 /**
@@ -100,53 +107,43 @@ export function assemble(opts: {
   emit: (event: GuiEvent) => Promise<void>;
   rateLimiter: MemoryRateLimiter;
   ai: AiProvider;
-  vcs: GitHubProvider;
   usage: UsageAccumulator;
   config: AppConfig;
   deployTarget: DeployTarget;
-  currentRepo: { owner: string; repo: string };
+  currentRepo: SelectedRepo;
   /** �V���b�g�_�E���O�ɃC�x���g�z���� drain ����iNode �� EventDispatcher �p�j�B */
   closeEvents?: () => Promise<void>;
 }): WorkerContext {
-  const { db, emit, rateLimiter, ai, vcs, usage, config, deployTarget, currentRepo, closeEvents } = opts;
+  const { db, emit, rateLimiter, ai, usage, config, deployTarget, currentRepo, closeEvents } = opts;
 
-  // �o�͐�� stdout �̂݁iCloudflare �ł� Workers Logs�j�B
   const logger = new Logger({ minLevel: "info" });
-
-  // �P��v���Z�X/isolate ���� RepoRunner�iHealingRunner �� CodeRunner ���������j
-  const runner = new RepoRunner(vcs, ai, db);
-
-  const healingConfig: HealingConfig = {
-    ...defaultHealingConfig,
-    vcs: {
-      ...defaultHealingConfig.vcs,
-      owner: currentRepo.owner,
-      repo: currentRepo.repo,
-      baseBranch: defaultHealingConfig.vcs.baseBranch,
-    },
-  };
-
-  const ports: Ports = {
-    ai,
-    vcs,
-    db,
-    emit,
-    runner,
-    rateLimiter,
-  };
   const auth = new AuthService(db);
-
-  const refreshRepo = (nextOwner: string, nextRepo: string): void => {
-    currentRepo.owner = nextOwner;
-    currentRepo.repo = nextRepo;
-    vcs.setRepo(nextOwner, nextRepo);
-    healingConfig.vcs.owner = nextOwner;
-    healingConfig.vcs.repo = nextRepo;
+  const repositoryOAuth = new RepositoryOAuth(db, config.oauth);
+  const repositoryClient: RepositoryClient = (repo) => {
+    const provider = repo.provider ?? "github";
+    const credentials = {
+      accessToken: () => repositoryOAuth.accessToken(provider),
+      rejected: (token: string) => repositoryOAuth.invalidate(provider, token),
+    };
+    if (provider === "gitlab") return new GitLabProvider(repo.owner, repo.repo, credentials);
+    return new GitHubProvider({
+      owner: repo.owner, repo: repo.repo, token: repo.auth === "oauth" ? credentials : config.githubToken,
+    });
   };
 
-  return {
-    ports,
-    config: healingConfig,
+  function scope(repo: SelectedRepo, repository: RepositoryVcs) {
+    const healingConfig: HealingConfig = {
+      ...defaultHealingConfig,
+      vcs: { ...defaultHealingConfig.vcs, ...repo, baseBranch: repo.defaultBranch || defaultHealingConfig.vcs.baseBranch },
+    };
+    const ports: Ports = {
+      ai, vcs: repository, db, emit, runner: new RepoRunner(repository, ai, db, repo), rateLimiter,
+    };
+    return { ports, config: healingConfig, currentRepo: repo };
+  }
+
+  const context: WorkerContext = {
+    ...scope(currentRepo, repositoryClient(currentRepo)),
     auth,
     logger,
     registrationEnabled: config.registrationEnabled,
@@ -154,8 +151,12 @@ export function assemble(opts: {
     deployTarget,
     usage,
     startedAt: config.startedAt,
-    currentRepo,
-    refreshRepo,
+    repositoryOAuth,
+    repositoryClient,
+    withRepository: async () => {
+      const selected = await getSelectedRepo(new SettingsRepository(db)) ?? currentRepo;
+      return { ...context, ...scope(selected, repositoryClient(selected)) };
+    },
     close: async () => {
       // Node �� EventDispatcher �� drain ���Ē�~�BCloudflare �� Queue ���z������B
       await closeEvents?.();
@@ -164,6 +165,7 @@ export function assemble(opts: {
       db.close?.();
     },
   };
+  return context;
 }
 
 /** Node ��p�G���g���BDB �h���C�o�[�ɉ����� Adapter ��g�ݗ��Ă�B */
@@ -195,18 +197,13 @@ export async function buildContext(config: AppConfig): Promise<WorkerContext> {
   const rateLimiter = new MemoryRateLimiter();
 
   const currentRepo = await resolveCurrentRepo(db, config.githubToken);
-  const vcs = new GitHubProvider({
-    token: config.githubToken,
-    owner: currentRepo.owner,
-    repo: currentRepo.repo,
-  });
+
 
   const wctx = assemble({
     db,
     emit,
     rateLimiter,
     ai,
-    vcs,
     usage,
     config,
     deployTarget: "node",
@@ -235,11 +232,7 @@ export async function buildContextFromBindings(env: CloudflareBindings): Promise
   const ai = createLlmGateway(config, usage);
 
   const currentRepo = await resolveCurrentRepo(db, config.githubToken);
-  const vcs = new GitHubProvider({
-    token: config.githubToken,
-    owner: currentRepo.owner,
-    repo: currentRepo.repo,
-  });
+
 
   return assemble({
     db,
@@ -248,7 +241,6 @@ export async function buildContextFromBindings(env: CloudflareBindings): Promise
     },
     rateLimiter,
     ai,
-    vcs,
     usage,
     config,
     deployTarget: "cloudflare",

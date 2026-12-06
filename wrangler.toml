@@ -58,10 +58,10 @@ dead_letter_queue = "ouroboros-dlq"
 [triggers]
 crons = ["0 * * * *"]
 
-# シークレット（`wrangler secret put <NAME>` で設定）:
-#   GITHUB_TOKEN       PR/Issue 作成。owner/repo はこのトークンから自動検出される
-#   OPENAI_API_KEY     AI キー（ANTHROPIC_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY でも可。1 つ以上必須）
-#   LAYA_API_KEY       （任意）ローカル Laya に Bearer 認証が必要な場合だけ
+# Secrets: API_KEY, DECISION_MODEL_API_KEY, OAUTH_ENCRYPTION_KEY,
+# GITHUB_OAUTH_CLIENT_SECRET / GITLAB_OAUTH_CLIENT_SECRET, or GITHUB_TOKEN.
+# Variables: API_ENDPOINT, API_BASE_URL, OAUTH_PUBLIC_ORIGIN,
+# GITHUB_OAUTH_CLIENT_ID / GITLAB_OAUTH_CLIENT_ID.
 #
 # 注意: `[build] command` は書かない。Workers Builds は wrangler 設定内の
 # ビルド設定を無視するため、ビルドは package.json の `deploy` script が担う

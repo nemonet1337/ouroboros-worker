@@ -55,8 +55,8 @@ export async function runScheduledTick(
     console.log(`[cron] stale sweep: inspections=${nInsp} healing=${nHeal} code=${nCode}`);
   }
 
-  if (await shouldRunScheduledHealing(ctx, new Date())) {
-    const trigger = makeTriggerHealing(config, ctx);
+  if (await shouldRunScheduledHealing(ctx, now)) {
+    const trigger = makeTriggerHealing(config, await ctx.withRepository?.() ?? ctx);
     await trigger({ trigger: "cron", dryRun: false, autoFix: true, phase: "analyze" });
   }
 }

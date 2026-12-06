@@ -1,7 +1,7 @@
 ﻿import { vi } from "vitest";
 import type { AiProvider, AiCompletionRequest } from "../ai/types";
 import type {
-  CodeCommitResult,
+  CodePublishOptions,
   CodeGenerateOptions,
   CodeGenerateResult,
   CodeInitOptions,
@@ -9,7 +9,6 @@ import type {
   CodeReadResult,
   CodeRunner,
   CodeSearchResult,
-  CodeWriteResult,
   HealingRunner,
   RunFixOptions,
   RunnerFixResult,
@@ -117,17 +116,7 @@ export class NoopRunner implements HealingRunner, CodeRunner {
     return { results: [] };
   }
 
-  async write(_opts: { sessionId: string; files: { path: string; content: string }[] }): Promise<CodeWriteResult> {
-    return { success: false, files: [] };
-  }
-
-  async commit(_opts: { sessionId: string; message: string }): Promise<CodeCommitResult> {
-    return { success: false, commitHash: "" };
-  }
-
-  async push(_opts: { sessionId: string; branch: string }): Promise<{ success: boolean }> {
-    return { success: false };
-  }
+  async publish(_opts: CodePublishOptions): Promise<void> {}
 
   async generate(_opts: CodeGenerateOptions): Promise<CodeGenerateResult> {
     return { patches: [], model: "", error: "no runner configured" };

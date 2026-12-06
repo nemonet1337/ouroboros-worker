@@ -22,6 +22,7 @@ describe("ProposalManager", () => {
           return [
             {
               id: "inspection-123",
+              target: "https://github.com/owner/repo",
               user_id: "user-1",
               result: JSON.stringify({
                 findings: [],
@@ -75,10 +76,11 @@ describe("ProposalManager", () => {
       ],
     });
     const runner = new NoopRunner();
-    runner.commit = vi.fn().mockResolvedValue({ success: true, commitHash: "abc" });
-    runner.push = vi.fn().mockResolvedValue({ success: true });
+    runner.init = vi.fn().mockResolvedValue({ success: true, repoPath: "https://github.com/owner/repo", fileList: [] });
+    runner.generate = vi.fn().mockResolvedValue({ patches: [], model: "openai/gpt-6-luna" });
+    runner.publish = vi.fn().mockResolvedValue(undefined);
 
-    const manager = new ProposalManager(mockAi(aiResponse), mockDb, mockVcs, "http://repo");
+    const manager = new ProposalManager(mockAi(aiResponse), mockDb, mockVcs, "https://github.com/owner/repo");
     const result = await manager.applyProposal("inspection-123", "user-1", runner);
 
     expect(result.prNumber).toBe(42);

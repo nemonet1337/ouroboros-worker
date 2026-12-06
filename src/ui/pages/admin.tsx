@@ -4,9 +4,11 @@ import { Layout } from "../layout";
 
 interface AdminPageProps {
   user?: AuthedUser;
+  connections?: Array<{ provider: "github" | "gitlab"; configured: boolean; account: string | null; disconnected: boolean }>;
+  connectionMessage?: string;
 }
 
-export const AdminPage: FC<AdminPageProps> = ({ user }) => {
+export const AdminPage: FC<AdminPageProps> = ({ user, connections = [], connectionMessage }) => {
   return (
     <Layout user={user}>
       {/* ページヘッダー */}
@@ -27,6 +29,28 @@ export const AdminPage: FC<AdminPageProps> = ({ user }) => {
       </div>
 
       <div class="space-y-6">
+        <section class="card card-glass shadow-lg">
+          <div class="card-body p-6">
+            <h2 class="card-title">リポジトリ接続</h2>
+            {connectionMessage && <p role="status">{connectionMessage}</p>}
+            {connections.map(({ provider, configured, account, disconnected }) => (
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p>
+                  <strong>{provider === "github" ? "GitHub" : "GitLab"}</strong>{" "}
+                  {account ?? (configured ? (disconnected ? "再接続が必要です" : "未接続") : "OAuth 未設定")}
+                </p>
+                {configured && <div class="flex gap-2">
+                  <form method="post" action={`/oauth/repositories/${provider}/start`}>
+                    <button type="submit" class="btn btn-sm btn-primary">{account || disconnected ? "再接続" : "接続"}</button>
+                  </form>
+                  {account && <form method="post" action={`/oauth/repositories/${provider}/disconnect`}>
+                    <button type="submit" class="btn btn-sm">解除</button>
+                  </form>}
+                </div>}
+              </div>
+            ))}
+          </div>
+        </section>
         {/* 新規登録トグルカード（上部に配置してアクセスしやすく） */}
         <div class="card card-glass shadow-lg">
           <div class="card-body p-6">

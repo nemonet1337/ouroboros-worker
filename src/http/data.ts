@@ -221,20 +221,24 @@ export interface PublicConfig extends Record<string, unknown> {
   gitTokenSet: boolean;
   /** AI プロバイダーキーの設定有無。値は含まない。 */
   aiKeys: AiKeyStatus;
+  aiEndpoint?: string;
+  decisionModelKeySet?: boolean;
 }
 
 /** GUI に設定有無だけを露出する AI プロバイダーキー。 */
 export type AiProviderKeyName = "openai" | "anthropic" | "xai" | "openrouter" | "laya";
-export type AiKeyStatus = Record<AiProviderKeyName, boolean>;
+export type AiKeyStatus = Record<AiProviderKeyName, boolean> & { endpoint?: string; decision?: boolean };
 
 /** AppConfig の AI キーを設定有無だけに落とす。値は GUI に返さない。 */
 export function aiKeyStatus(config: AppConfig): AiKeyStatus {
   return {
-    openai: !!config.openaiKey,
-    anthropic: !!config.anthropicKey,
-    xai: !!config.xaiKey,
-    openrouter: !!config.openrouterKey,
+    openai: !!(config.apiKey ? config.apiEndpoint === "openai" : config.openaiKey),
+    anthropic: !!(config.apiKey ? config.apiEndpoint === "anthropic" : config.anthropicKey),
+    xai: !!(config.apiKey ? config.apiEndpoint === "xai" : config.xaiKey),
+    openrouter: !!(config.apiKey ? config.apiEndpoint === "openrouter" : config.openrouterKey),
     laya: !!config.layaKey,
+    endpoint: config.apiEndpoint,
+    decision: !!(config.decisionModelKey || config.layaKey),
   };
 }
 
@@ -324,5 +328,7 @@ export async function loadPublicConfig(
     gitRepository: owner && repo ? `${owner}/${repo}` : "",
     gitTokenSet: githubTokenSet,
     aiKeys,
+    aiEndpoint: aiKeys.endpoint,
+    decisionModelKeySet: aiKeys.decision ?? aiKeys.laya,
   };
 }

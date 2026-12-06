@@ -1,9 +1,10 @@
 ﻿import type { GuiEvent } from "./events";
 import type { WorkerContext } from "../context";
-import { SettingsRepository } from "../db/repositories";
-import { getRoutingConfig } from "../config/settings.keys";
+import { HealingRunRepository, InspectionRepository, SettingsRepository } from "../db/repositories";
+import { getRoutingConfig, parseRepositoryUrl, parseSelectedRepo, repositoryUrl } from "../config/settings.keys";
 import { runInspectionPipeline } from "../inspection/pipeline";
 import { CodeSessionManager } from "../code/session.manager";
+import { mergeHealingSummary, parseHealingSummary } from "../healing/summary";
 import { runHealingLifecycle } from "../healing/lifecycle";
 
 /**
@@ -12,17 +13,31 @@ import { runHealingLifecycle } from "../healing/lifecycle";
  * buildContext / buildContextFromBindings で組み立てたものを使う。
  * 恒久エラーは投げっぱなしにせずログに残して次のイベントへ進む。
  */
-export async function handleGuiEvents(events: GuiEvent[], ctx: WorkerContext): Promise<void> {
-  const log = ctx.logger.child("queue");
+export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerContext): Promise<void> {
+  const log = baseContext.logger.child("queue");
 
   for (const event of events) {
     try {
+      const ctx = await baseContext.withRepository?.() ?? baseContext;
+      const selected = repositoryUrl(ctx.currentRepo);
       switch (event.type) {
         case "healing.requested": {
           const runId = String(event.payload.runId ?? "");
           if (!runId) {
             await log.error("healing.requested missing runId", {});
             continue;
+          }
+          if (ctx.repositoryClient) {
+            const runs = new HealingRunRepository(ctx.ports.db);
+            const run = await runs.find(runId);
+            if (!run || run.status === "canceled") break;
+            if (!selected || parseHealingSummary(run.summary).repoUrl !== selected || event.payload.repoUrl !== selected) {
+              await runs.update(runId, {
+                status: "failed",
+                summary: mergeHealingSummary(run.summary, { error: "対象リポジトリが変わったか不明です。解析をやり直してください。" }),
+              });
+              break;
+            }
           }
           await log.info("started healing job", {
             runId,
@@ -48,6 +63,19 @@ export async function handleGuiEvents(events: GuiEvent[], ctx: WorkerContext): P
           if (!inspectionId || !userId) {
             await log.error("inspection.requested missing inspectionId/userId", {});
             continue;
+          }
+          if (ctx.repositoryClient) {
+            const inspections = new InspectionRepository(ctx.ports.db);
+            const row = await inspections.find(inspectionId, userId);
+            if (!row || row.status === "canceled") break;
+            const target = row.target && (parseRepositoryUrl(row.target) ?? parseSelectedRepo(row.target));
+            if (!selected || !target || repositoryUrl(target) !== selected ||
+                (event.payload.repoUrl && event.payload.repoUrl !== selected)) {
+              await inspections.updateProgress(inspectionId, userId, "failed", [{
+                step: "failed", message: "対象リポジトリが変わったか不明です。解析をやり直してください。",
+              }]);
+              break;
+            }
           }
           await runInspectionPipeline({
             ctx,

@@ -1,6 +1,7 @@
 import type { AiProvider } from "../ai/types";
 import type { DbAdapter } from "../db/adapter";
 import type { VcsProvider } from "../core/vcs";
+import { parseRepositoryUrl, parseSelectedRepo, repositoryUrl } from "../config/settings.keys";
 import type { CodeRunner } from "../core/runner";
 
 export class ProposalManager {
@@ -8,7 +9,8 @@ export class ProposalManager {
     private readonly ai: AiProvider,
     private readonly db: DbAdapter,
     private readonly vcs: VcsProvider,
-    private readonly repoUrl: string = ""
+    private readonly repoUrl: string = "",
+    private readonly defaultBranch: string = "main"
   ) {}
 
   async generateProposal(inspectionId: string, userId: string, model?: string): Promise<void> {
@@ -71,57 +73,48 @@ ${compact}`;
   }
 
   async applyProposal(inspectionId: string, userId: string, runner: CodeRunner, model?: string): Promise<{ prNumber: number; prUrl: string }> {
-    const rows = (await this.db.query<{ id: string; user_id: string; status: string; result: string }>(
+    const rows = (await this.db.query<{ id: string; user_id: string; status: string; result: string; target: string | null }>(
       `SELECT * FROM inspections WHERE id = ? AND user_id = ?`,
       [inspectionId, userId]
-    )) as { id: string; user_id: string; status: string; result: string }[];
+    )) as { id: string; user_id: string; status: string; result: string; target: string | null }[];
     if (!rows.length) throw new Error("inspection not found");
 
     const row = rows[0];
+    const target = row.target && (parseRepositoryUrl(row.target) ?? parseSelectedRepo(row.target));
+    if (this.repoUrl && (!target || repositoryUrl(target).toLowerCase() !== this.repoUrl.toLowerCase())) {
+      throw new Error("対象リポジトリが変わったか不明です。解析をやり直してください。");
+    }
     const resultData = JSON.parse(row.result);
     const instruction = resultData.proposal?.summary || "Refactor code based on inspection findings";
 
-    await runner.init({
-      repoUrl: this.repoUrl || "https://github.com/example/repo",
-      branch: "main",
+    if (!this.repoUrl) throw new Error("対象リポジトリを選択してください。");
+    const initial = await runner.init({
+      repoUrl: this.repoUrl,
+      branch: this.defaultBranch,
       sessionId: inspectionId,
     });
 
-    const { patches } = await runner.generate({
+    if (!initial.success) throw new Error("Failed to initialize refactoring");
+
+    const { patches, error } = await runner.generate({
       instruction,
       sessionId: inspectionId,
       model,
+      modelOverride: !!model,
     });
+    if (error) throw new Error(error);
 
     const branch = `refactor/${inspectionId.slice(0, 8)}`;
-    for (const patch of patches) {
-      await runner.write({
-        sessionId: inspectionId,
-        files: [{ path: patch.file, content: patch.fixedContent }],
-      });
-    }
-
-    const commitResult = await runner.commit({
-      sessionId: inspectionId,
-      message: `Refactor Proposal: ${instruction.slice(0, 70)}`,
-    });
-
-    if (!commitResult.success) {
-      throw new Error("failed to commit refactoring changes");
-    }
-
-    const pushResult = await runner.push({
+    await runner.publish({
       sessionId: inspectionId,
       branch,
+      message: `Refactor Proposal: ${instruction.slice(0, 70)}`,
+      files: patches.map((patch) => ({ path: patch.file, content: patch.fixedContent })),
     });
-
-    if (!pushResult.success) {
-      throw new Error("failed to push refactor branch");
-    }
 
     const pr = await this.vcs.createPR({
       branch,
-      baseBranch: "main",
+      baseBranch: this.defaultBranch,
       title: `Refactor Proposal: ${instruction.slice(0, 50)}`,
       body: `## Refactor Proposal\n\n${instruction}\n\nGenerated refactoring applied automatically.`,
     });

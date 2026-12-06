@@ -3,6 +3,7 @@ import {
   DEFAULT_TEXT_MODEL,
   EMBED_BATCH_LIMIT,
   isTextGenerationTask,
+  isEmbeddingTask,
 } from "../config/deployment";
 import type {
   AiCompletionRequest,
@@ -14,7 +15,7 @@ import type {
   LocalDecisionConfig,
 } from "./types";
 import type { ReasoningEffort } from "../config/routing";
-import { decideLaya, decideOpenAI, decideOpenRouter } from "./decisions";
+import { decideLaya, decideLayaBatch, decideOpenAI, decideOpenRouter } from "./decisions";
 
 const AI_TIMEOUT_MS = 600_000;
 const MODELS_TTL_MS = 60 * 60 * 1000;
@@ -30,6 +31,10 @@ export interface AiUsageEvent {
 }
 
 export interface LlmGatewayOptions {
+  apiKey?: string;
+  apiEndpoint?: string;
+  apiBaseUrl?: string;
+  decisionModelKey?: string;
   openaiKey?: string;
   anthropicKey?: string;
   xaiKey?: string;
@@ -45,15 +50,19 @@ interface ProviderEntry {
 }
 
 function providerEntry(provider: string, opts: LlmGatewayOptions): ProviderEntry | null {
+  const selected = opts.apiKey ? opts.apiEndpoint ?? "openai" : undefined;
+  const key = (legacy: string | undefined) => selected ? (selected === provider ? opts.apiKey : undefined) : legacy;
   switch (provider) {
+    case "custom":
+      return opts.apiBaseUrl ? { key: key(undefined), baseUrl: opts.apiBaseUrl, timeoutMs: AI_TIMEOUT_MS } : null;
     case "openai":
-      return { key: opts.openaiKey, baseUrl: "https://api.openai.com/v1", timeoutMs: AI_TIMEOUT_MS };
+      return { key: key(opts.openaiKey), baseUrl: "https://api.openai.com/v1", timeoutMs: AI_TIMEOUT_MS };
     case "anthropic":
-      return { key: opts.anthropicKey, baseUrl: "https://api.anthropic.com/v1", timeoutMs: AI_TIMEOUT_MS };
+      return { key: key(opts.anthropicKey), baseUrl: "https://api.anthropic.com/v1", timeoutMs: AI_TIMEOUT_MS };
     case "xai":
-      return { key: opts.xaiKey, baseUrl: "https://api.x.ai/v1", timeoutMs: XAI_TIMEOUT_MS };
+      return { key: key(opts.xaiKey), baseUrl: "https://api.x.ai/v1", timeoutMs: XAI_TIMEOUT_MS };
     case "openrouter":
-      return { key: opts.openrouterKey, baseUrl: "https://openrouter.ai/api/v1", timeoutMs: AI_TIMEOUT_MS };
+      return { key: key(opts.openrouterKey), baseUrl: "https://openrouter.ai/api/v1", timeoutMs: AI_TIMEOUT_MS };
     default:
       return null;
   }
@@ -145,7 +154,7 @@ export class LlmGateway implements AiProvider {
     const provider = model.split("/")[0] ?? "";
     const entry = providerEntry(provider, this.opts);
     if (!entry || !entry.key) {
-      throw new Error(`model ${model} is not available: no API key for provider "${provider}"`);
+      throw new Error(`model ${model} is not available: no API key for provider "${provider}". Select a model for the configured endpoint in Settings → Models.`);
     }
     const parts = model.split("/").slice(1).join("/");
 
@@ -230,13 +239,14 @@ export class LlmGateway implements AiProvider {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       }),
       timeoutMs,
       "request timed out"
     );
     if (!res.ok) {
-      throw new Error(`${url} failed: ${res.status} ${await res.text().catch(() => "")}`);
+      throw new Error(`${url} failed: ${res.status}`);
     }
     return res.json();
   }
@@ -290,6 +300,14 @@ export class LlmGateway implements AiProvider {
   private async fetchProviderModels(): Promise<AiModelInfo[]> {
     const out: AiModelInfo[] = [];
     const jobs: Promise<AiModelInfo[]>[] = [];
+    const custom = providerEntry("custom", this.opts);
+    if (custom?.key) {
+      jobs.push(this.getJson(`${custom.baseUrl}/models`, custom.key, {}, custom.timeoutMs)
+        .then((json) => ((json as { data?: Array<{ id?: string }> })?.data ?? [])
+          .filter((m) => typeof m.id === "string")
+          .map((m) => ({ value: `custom/${m.id}`, label: m.id!, provider: "custom", task: isEmbeddingTask(m.id) ? "Text Embeddings" : undefined })))
+        .catch(() => []));
+    }
 
     const openai = providerEntry("openai", this.opts);
     if (openai?.key) {
@@ -303,6 +321,7 @@ export class LlmGateway implements AiProvider {
                 value: `openai/${m.id}`,
                 label: m.id as string,
                 provider: "openai",
+                task: isEmbeddingTask(m.id) ? "Text Embeddings" : undefined,
               }));
           })
           .catch(() => [])
@@ -342,6 +361,7 @@ export class LlmGateway implements AiProvider {
                 value: `xai/${m.id}`,
                 label: m.id as string,
                 provider: "xai",
+                task: isEmbeddingTask(m.id) ? "Text Embeddings" : undefined,
               }));
           })
           .catch(() => [])
@@ -388,6 +408,7 @@ export class LlmGateway implements AiProvider {
     const res = await withTimeout(
       fetch(url, {
         headers: { Authorization: `Bearer ${key}`, ...extraHeaders },
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       }),
       timeoutMs,
@@ -406,25 +427,26 @@ export class LlmGateway implements AiProvider {
   async decide(req: AiDecisionRequest, local?: LocalDecisionConfig): Promise<AiDecisionResult> {
     if (local) {
       try {
-        return await decideLaya(local, req, this.opts.layaKey);
-      } catch (err) {
-        console.warn("[gateway] local decision failed, falling back to remote:", err instanceof Error ? err.message : err);
+        return await decideLaya(local, req, this.opts.decisionModelKey ?? this.opts.layaKey);
+      } catch (error) {
+        if (!req.model) throw error;
+        console.warn("[gateway] local decision failed, falling back to remote");
+        return this.decide({ ...req, useDedicatedKey: false });
       }
     }
-    return this.decideRemote(req);
-  }
-
-  private async decideRemote(req: AiDecisionRequest): Promise<AiDecisionResult> {
     const model = req.model;
     const provider = model?.split("/")[0] ?? "";
-    const entry = providerEntry(provider, this.opts);
-    if (!model || !entry?.key) {
-      throw new Error(`decision model ${String(model)} is not available for provider "${provider}"`);
-    }
-    if (provider === "openai") return decideOpenAI(model, req, entry.key);
-    if (provider === "openrouter") return decideOpenRouter(model, req, entry.key);
+    const key = (req.useDedicatedKey === false ? undefined : this.opts.decisionModelKey)
+      ?? providerEntry(provider, this.opts)?.key;
+    if (!model || !key) throw new Error("Decision Model API Key is not configured");
+    if (provider === "openai") return decideOpenAI(model, req, key);
+    if (provider === "openrouter") return decideOpenRouter(model, req, key);
     throw new Error(`provider "${provider}" does not support the decisions API`);
   }
+  async decideBatch(states: string[], questions: AiDecisionRequest["questions"], local: LocalDecisionConfig) {
+    return decideLayaBatch(local, states, questions, this.opts.decisionModelKey ?? this.opts.layaKey);
+  }
+
 }
 
 interface OpenRouterModel {

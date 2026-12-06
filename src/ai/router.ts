@@ -206,7 +206,13 @@ export async function resolveDecision(opts: ResolveDecisionOptions): Promise<Res
   }
 
   try {
-    const result = await ai.decide({ state, questions: qs, model: config.routerModel });
+    const result = await ai.decide({
+      state, questions: qs, model: config.routerModel,
+      ...(config.decisionBackend === "local" ? { useDedicatedKey: false as const } : {}),
+    });
+    if (parseDifficulty(result.answers.difficulty) === null && parseTier(result.answers.tier) === "unknown") {
+      return { answers: null, backend: "remote", available: false };
+    }
     return { answers: result.answers, backend: "remote", available: true };
   } catch (err) {
     console.warn(

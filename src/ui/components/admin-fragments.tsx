@@ -72,7 +72,7 @@ const AI_KEY_ROWS: Array<{ key: keyof PublicConfig["aiKeys"]; label: string }> =
   { key: "anthropic", label: "Anthropic" },
   { key: "xai", label: "xAI" },
   { key: "openrouter", label: "OpenRouter" },
-  { key: "laya", label: "Laya（ローカル判定・任意）" },
+
 ];
 
 interface ConfigViewProps {
@@ -80,6 +80,8 @@ interface ConfigViewProps {
     gitRepository?: string | null;
     gitTokenSet?: boolean;
     aiKeys?: PublicConfig["aiKeys"];
+    aiEndpoint?: string;
+    decisionModelKeySet?: boolean;
   };
 }
 
@@ -109,12 +111,21 @@ export const ConfigView: FC<ConfigViewProps> = ({ config }) => {
       <div>
         <dt class="text-xs font-semibold uppercase tracking-wider opacity-50">AI プロバイダーキー</dt>
         <dd class="mt-1.5 space-y-2">
-          {AI_KEY_ROWS.map((row) => (
+          {config.aiEndpoint ? (
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs opacity-75">API_KEY ({config.aiEndpoint})</span>
+              <KeyStatusBadge ok />
+            </div>
+          ) : AI_KEY_ROWS.map((row) => (
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs opacity-75">{row.label}</span>
               <KeyStatusBadge ok={config.aiKeys?.[row.key] === true} />
             </div>
           ))}
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs opacity-75">Decision Model API Key</span>
+            <KeyStatusBadge ok={!!config.decisionModelKeySet} />
+          </div>
           <p class="text-[11px] opacity-45 pt-1">
             値は表示されません。Node は <code class="font-mono">.env</code>、Cloudflare は{" "}
             <code class="font-mono">wrangler secret put</code> で設定します。

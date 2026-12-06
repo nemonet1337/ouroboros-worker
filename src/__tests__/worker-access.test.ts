@@ -89,7 +89,7 @@ beforeEach(async () => {
   const context: WorkerContext = {
     ports, auth, config, logger: new Logger(), githubTokenSet: false, deployTarget: "cloudflare",
     usage: new UsageAccumulator(), startedAt: START.toISOString(), currentRepo: config.vcs,
-    refreshRepo: vi.fn(), close: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
   };
   vi.mocked(buildContextFromBindings).mockResolvedValue(context);
 });

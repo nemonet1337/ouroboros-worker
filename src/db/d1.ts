@@ -12,8 +12,9 @@ export class D1Adapter implements DbAdapter {
     return results ?? [];
   }
 
-  async exec(sql: string, params: SqlParam[] = []): Promise<void> {
-    await this.db.prepare(sql).bind(...params).run();
+  async exec(sql: string, params: SqlParam[] = []): Promise<number> {
+    const { meta } = await this.db.prepare(sql).bind(...params).run();
+    return meta.changes;
   }
 
   async batch(statements: { sql: string; params?: SqlParam[] }[]): Promise<void> {

@@ -18,6 +18,7 @@ export interface HealingSummaryPr {
 }
 
 export interface HealingSummary {
+  repoUrl?: string;
   error?: string;
   canceled?: boolean;
   at?: number;

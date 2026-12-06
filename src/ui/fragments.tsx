@@ -48,7 +48,7 @@ import { HealingFixModalBody } from "./components/healing-fix-modal";
 import { RepoSelector } from "./components/repo-selector";
 import { NotificationBell, type NotificationItem } from "./components/notification-bell";
 import { RegistrationToggle, ConfigView } from "./components/admin-fragments";
-import { getSelectedRepo, setSelectedRepo, setFeatureFlags } from "../config/settings.keys";
+import { getSelectedRepo, parseRepoPath, repositoryUrl, setSelectedRepo, setFeatureFlags, type SelectedRepo } from "../config/settings.keys";
 import { ModelPricingPanel } from "./components/model-pricing";
 
 const SESSION_COOKIE = "ouro_session";
@@ -70,6 +70,9 @@ export interface FragmentDeps {
   /** 環境変数 OURO_REGISTRATION_ENABLED による上書き。未設定なら DB 設定に従う。 */
   registrationEnabled?: boolean;
   githubTokenSet?: boolean;
+  currentRepo?: SelectedRepo;
+  repositoryOAuth?: import("../auth/repository-oauth").RepositoryOAuth;
+  repositoryClient?: import("../core/vcs").RepositoryClient;
   /** AI プロバイダーキーの設定有無（値は含まない）。未指定なら全て未設定扱い。 */
   aiKeys?: AiKeyStatus;
   triggerHealing: (opts: TriggerHealingOpts) => Promise<TriggerHealingResult>;
@@ -106,13 +109,10 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   const runs = new HealingRunRepository(ports.db);
   const settingsRepo = new SettingsRepository(ports.db);
   const codeSessions = new CodeSessionRepository(ports.db);
-  const codeManager = new CodeSessionManager(ports.db, ports.runner);
+  const codeManager = new CodeSessionManager(ports.db, ports.runner, deps.currentRepo);
   const makeProposalManager = async () => {
-    const selected = await getSelectedRepo(settingsRepo);
-    const repoUrl = selected
-      ? `https://github.com/${selected.owner}/${selected.repo}`
-      : `https://github.com/${deps.config.vcs.owner}/${deps.config.vcs.repo}`;
-    return new ProposalManager(ports.ai, ports.db, ports.vcs, repoUrl);
+    const selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo) ?? deps.config.vcs;
+    return new ProposalManager(ports.ai, ports.db, ports.vcs, repositoryUrl(selected), deps.config.vcs.baseBranch);
   };
 
   // 失敗時も生の JSON/スタックではなく alert フラグメントを返す。
@@ -222,35 +222,55 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   });
 
   // ── リポジトリ選択（システム全体で 1 つ） ─────────────────────────────────
+  const repositoryOptions = async () => {
+    const choices = await Promise.all((["github", "gitlab"] as const).map(async (provider) => ({
+      provider, status: await deps.repositoryOAuth?.status(provider),
+    })));
+    const sources: Array<{ provider: "github" | "gitlab"; auth: "oauth" | "token" }> =
+      choices.filter(({ status }) => !!status?.account).map(({ provider }) => ({ provider, auth: "oauth" }));
+    if (deps.githubTokenSet) sources.push({ provider: "github", auth: "token" });
+    return sources;
+  };
+
+  const renderRepos = async (selected: SelectedRepo | null, canSelect: boolean, error?: string) => {
+    const sources = canSelect ? await repositoryOptions() : [];
+    const repos = (await Promise.all(sources.map(async ({ provider, auth }) => {
+      try {
+        const items = await deps.repositoryClient?.({ owner: "", repo: "", provider, auth }).listRepos?.() ?? [];
+        return items.map((item) => ({ ...item, provider, auth }));
+      } catch {
+        return [];
+      }
+    }))).flat();
+    return <RepoSelector repos={repos} selected={selected} sources={sources} canSelect={canSelect} error={error} />;
+  };
+
   app.get("/repos", async (c) => {
-    const selected = await getSelectedRepo(settingsRepo);
-    let repos: Awaited<ReturnType<NonNullable<typeof ports.vcs.listRepos>>> = [];
-    try {
-      repos = ports.vcs.listRepos ? await ports.vcs.listRepos() : [];
-    } catch {
-      // 一覧取得に失敗しても手動入力は可能
-    }
-    return c.html(<RepoSelector repos={repos} selected={selected} />);
+    return c.html(await renderRepos(
+      deps.currentRepo ?? await getSelectedRepo(settingsRepo), c.get("identity").user.role === "admin",
+    ));
   });
 
-  app.post("/repos/select", async (c) => {
+  app.post("/repos/select", requireAdmin, async (c) => {
     const body = await c.req.parseBody();
     const repo = typeof body.repo === "string" ? body.repo.trim() : "";
-    let selected: { owner: string; repo: string } | null;
-    let error: string | undefined;
+    const source = typeof body.source === "string" ? body.source : "github:token";
+    const trusted = await repositoryOptions();
+    const choice = trusted.find(({ provider, auth }) => source === `${provider}:${auth}`);
+    let selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo);
     try {
-      selected = await setSelectedRepo(settingsRepo, repo);
-    } catch (err) {
-      selected = await getSelectedRepo(settingsRepo);
-      error = (err as Error).message;
+      if (!choice || !deps.repositoryClient) throw new Error("管理画面でリポジトリの接続を設定してください。");
+      const parsed = parseRepoPath(repo, choice.provider);
+      if (!parsed) throw new Error("グループまたは所有者を含むリポジトリのパスを入力してください。");
+      const details = await deps.repositoryClient({ ...parsed, ...choice }).getRepo();
+      const canonical = parseRepoPath(details.fullName, choice.provider);
+      if (!canonical || !details.defaultBranch) throw new Error("リポジトリの既定ブランチが見つかりません。");
+      selected = { ...canonical, ...choice, defaultBranch: details.defaultBranch };
+      await setSelectedRepo(settingsRepo, selected);
+      return c.html(await renderRepos(selected, true));
+    } catch (error) {
+      return c.html(await renderRepos(selected, true, (error as Error).message));
     }
-    let repos: Awaited<ReturnType<NonNullable<typeof ports.vcs.listRepos>>> = [];
-    try {
-      repos = ports.vcs.listRepos ? await ports.vcs.listRepos() : [];
-    } catch {
-      // ignore
-    }
-    return c.html(<RepoSelector repos={repos} selected={selected} error={error} />);
   });
 
   // ── Inspection ────────────────────────────────────────────────────────────
@@ -281,8 +301,8 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
 
   app.post("/inspect", async (c) => {
     const userId = c.get("identity").user.id;
-    const selected = await getSelectedRepo(settingsRepo);
-    if (!selected) {
+    const selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo);
+    if (!selected?.owner || !selected.repo) {
       return c.html(
         <Alert type="error" message="対象リポジトリが選択されていません。ダッシュボードでリポジトリを選択してください。" />
       );
@@ -301,7 +321,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     await inspections.insert({
       id: inspectionId,
       user_id: userId,
-      target: `${selected.owner}/${selected.repo}`,
+      target: repositoryUrl(selected),
       result: "{}",
       status: "queued",
       progress: JSON.stringify([{ step: "queued", message: "解析をキューに登録しました。", at: Date.now() }]),
@@ -312,7 +332,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
       id: newId(),
       type: "inspection.requested",
       userId,
-      payload: { inspectionId, instruction },
+      payload: { inspectionId, instruction, repoUrl: repositoryUrl(selected) },
       enqueuedAt: Date.now(),
     });
 
@@ -333,8 +353,8 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   });
 
   app.post("/code/sessions", requireFlag(FLAGS.CODE_NEEDS_FIX, true), async (c) => {
-    const selected = await getSelectedRepo(settingsRepo);
-    if (!selected) {
+    const selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo);
+    if (!selected?.owner || !selected.repo) {
       return c.html(
         <Alert type="error" message="対象リポジトリが選択されていません。ダッシュボードでリポジトリを選択してください。" />
       );
@@ -347,9 +367,9 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const v = check.value;
     const id = await codeManager.create({
       userId: c.get("identity").user.id,
-      repoUrl: `https://github.com/${selected.owner}/${selected.repo}`,
-      branch: v.branch ?? "main",
-      baseBranch: v.baseBranch ?? "main",
+      repoUrl: repositoryUrl(selected),
+      branch: v.branch ?? selected.defaultBranch ?? "main",
+      baseBranch: v.baseBranch ?? selected.defaultBranch ?? "main",
       title: v.title,
       instruction: v.instruction,
     });
@@ -362,6 +382,9 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const sessionId = c.req.param("id")!;
     const row = await codeManager.get(sessionId, userId);
     if (!row) return c.html(<Alert type="error" message="セッションが見つかりません。" />);
+    if (deps.currentRepo && row.repo_url.toLowerCase() !== repositoryUrl(deps.currentRepo).toLowerCase()) {
+      return c.html(<Alert type="error" message="対象リポジトリの選択が変更されました。" />);
+    }
     if (row.status !== "ready" && row.status !== "failed") {
       return c.html(<Alert type="error" message={`現在の状態では生成できません: ${row.status}`} />);
     }
@@ -370,7 +393,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
       ["generating", Date.now(), sessionId, userId]
     );
     // model を渡さないと難易度判定が走る
-    const model = await auth.resolveModel(userId);
+    const model = c.get("identity").user.model;
     await ports.emit({
       id: newId(),
       type: "codegen.requested",
@@ -647,8 +670,8 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
 
   app.post("/healing", async (c) => {
     const userId = c.get("identity").user.id;
-    const selected = await getSelectedRepo(settingsRepo);
-    if (!selected) {
+    const selected = deps.currentRepo ?? await getSelectedRepo(settingsRepo);
+    if (!selected?.owner || !selected.repo) {
       return c.html(
         <Alert type="error" message="対象リポジトリが選択されていません。ダッシュボードでリポジトリを選択してください。" />
       );

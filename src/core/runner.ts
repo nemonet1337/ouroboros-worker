@@ -46,14 +46,11 @@ export interface CodeSearchResult {
   results: { file: string; line: number; content: string }[];
 }
 
-export interface CodeWriteResult {
-  success: boolean;
-  files: string[];
-}
-
-export interface CodeCommitResult {
-  success: boolean;
-  commitHash: string;
+export interface CodePublishOptions {
+  sessionId: string;
+  branch: string;
+  message: string;
+  files: { path: string; content: string }[];
 }
 
 export interface CodeInitOptions {
@@ -87,9 +84,7 @@ export interface CodeRunner {
   init(opts: CodeInitOptions): Promise<CodeInitResult>;
   read(opts: { sessionId: string; paths: string[] }): Promise<CodeReadResult>;
   search(opts: { sessionId: string; query: string; type: "grep" | "glob" }): Promise<CodeSearchResult>;
-  write(opts: { sessionId: string; files: { path: string; content: string }[] }): Promise<CodeWriteResult>;
-  commit(opts: { sessionId: string; message: string }): Promise<CodeCommitResult>;
-  push(opts: { sessionId: string; branch: string }): Promise<{ success: boolean }>;
+  publish(opts: CodePublishOptions): Promise<void>;
   generate(opts: CodeGenerateOptions): Promise<CodeGenerateResult>;
 }
 
