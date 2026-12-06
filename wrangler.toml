@@ -3,6 +3,17 @@ main = "src/worker.tsx"
 compatibility_date = "2026-10-10"
 compatibility_flags = ["nodejs_compat"]
 
+# Access JWT 検証は既定で無効。利用するフォークの設定例:
+# workers_dev = false
+# preview_urls = false
+# [vars]
+# ACCESS_JWT_REQUIRED = "true"
+# ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+# ACCESS_AUD = "your-access-application-audience"
+# ACCESS_ALLOWED_EMAIL = "owner@example.com" # 任意
+# [cache]
+# enabled = false
+
 # Workers Observability — console.log/warn/error とリクエストトレースを
 # Cloudflare ダッシュボード（Workers & Pages → ログ）で確認できる。
 [observability]
@@ -24,6 +35,9 @@ migrations_dir = "src/db/migrations"
 # run_worker_first = false（既定）: CSS は Worker を呼ばず直接配信される
 [assets]
 directory = "./public"
+# CSS も Worker の JWT 検証を通すデプロイで有効化する。
+# binding = "ASSETS"
+# run_worker_first = true
 
 # Queues — GUI イベントの非同期取り込み
 # 重イベント（inspection / codegen）が 1 invocation に複数入ると

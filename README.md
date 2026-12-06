@@ -5,7 +5,7 @@
 🌐 **English: [README.en.md](./README.en.md)**
 
 Ouroboros は問題を検出し、LLM が解析してパッチを生成、Pull Request を自動作成します。
-認証・マルチテナントな API トークン・構造化ログを備えています。
+セッション認証と構造化ログを備えています。
 
 **二重ターゲット** — Node.js 24（Docker / オンプレミス）を主、Cloudflare Worker を副の
 デプロイ先としてサポートします。ビジネスロジックは共有で、差し替わるのは
@@ -35,7 +35,7 @@ src/
 │   └── ai/        LlmGateway（4 プロバイダ）と decisions（Decisions API / Laya）
 ├── analytics/     AI 使用量アキュムレータ・コスト見積もり
 ├── analyzers/     AI 解析エンジン（findings のグルーピング・リスク評価）
-├── auth/          認証・セッション・API トークン管理
+├── auth/          認証・セッション管理
 ├── code/          コードセッション管理・バージョン追跡・キャッシュ
 ├── config/        設定・言語別ルール（10 言語対応）
 ├── db/            SQLite マイグレーション（TS ミラー + .sql）
@@ -165,14 +165,44 @@ npx wrangler secret put OPENAI_API_KEY     # 他プロバイダでも可
 npm run deploy
 ```
 
-- `npm run deploy` は `npm run build && wrangler deploy`。Tailwind CSS は
-  `public/assets/tailwind.css` にコピーされ、static assets として配信されます
-  （Worker を経由しません）。
+- `npm run deploy` は CSS をビルドして D1 の設定を解決し、`wrangler deploy` を実行します。
+  `public/assets/tailwind.css` は既定で Worker の手前から配信されます。
 - **Workers Builds** を使う場合は Deploy command を `npm run deploy` に設定してください。
   wrangler 設定内の `[build] command` は Workers Builds が無視するため書いていません。
 - マイグレーションは `wrangler d1 migrations apply` が単独で適用します。
   `runMigrations()`（TS ミラー）は Node 起動時だけ実行され、Cloudflare パスでは
   呼ばれません（`0013` の `ALTER TABLE` は非冪等で二重適用すると失敗します）。
+
+### Worker を Cloudflare Access と WARP で保護する（任意）
+
+Access JWT 検証は既定で無効です。Docker / Node.js は従来の `ouro_session` 認証を使います。
+有効にする場合は、自分のフォークの `wrangler.toml` に次を設定してください。
+
+```toml
+workers_dev = false
+preview_urls = false
+
+[vars]
+ACCESS_JWT_REQUIRED = "true"
+ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+ACCESS_AUD = "your-access-application-audience"
+ACCESS_ALLOWED_EMAIL = "owner@example.com" # 任意の追加制限
+
+[cache]
+enabled = false
+```
+
+既存の `[assets]` に `binding = "ASSETS"` と `run_worker_first = true` を足すと、CSS も
+Worker の JWT 検証を通ります。Cloudflare Access ではカスタムドメイン全体を保護し、WARP を
+必須にする環境では許可するユーザーを絞り、Require Gateway を必須にしてください。OPTIONS の
+バイパスは無効にします。Worker を通過した後も、保護された画面と API では `ouro_session` と
+既存の権限が必要です。
+
+Access を使わない Worker はすべての `ACCESS_*` 変数を省略するか、
+`ACCESS_JWT_REQUIRED = "false"` だけを設定してください。部分設定や誤ったフラグは Worker が拒否します。
+WARP 必須の環境では Deploy command を `npm run deploy -- --var ACCESS_JWT_REQUIRED:true` に固定すると、
+`[vars]` が欠落しても Worker は認証を無効にせず拒否します。反映後は WARP 接続中に画面・API・CSS が
+動作し、切断後は既存セッションがあっても保護対象に到達できないことを確認してください。
 
 ### AI モデル
 
@@ -223,8 +253,8 @@ GUI で「難易度判定」カードのバックエンドを **ローカル Lay
 
 - **自己修復ループ** — スキャン → AI による解析・グルーピング → AI 修正＋検証 →
   PR 作成 → エスカレーション Issue（自動修正不可のグループのみ）。
-- **認証とマルチテナント** — メール/パスワード（WebCrypto PBKDF2）、httpOnly セッション、
-  スコープ付きで失効可能な **API トークン**（`read` / `inspect` / `heal` / `admin`）。
+- **認証とマルチテナント** — メール/パスワード（WebCrypto PBKDF2）、HttpOnly セッション Cookie、
+  アプリ内ユーザーのロール。
 - **登録制御** — 公開登録の管理者トグル。最初に登録したユーザーが管理者になります。
 - **テレメトリ** — 構造化ログは stdout / Workers Logs。プロンプトキャッシュのヒット量も heal 履歴に表示。
 - **非同期オーケストレーション** — GUI イベントは非同期キューで処理
@@ -256,25 +286,23 @@ GUI で「難易度判定」カードのバックエンドを **ローカル Lay
 | ------- | ----------------------------- | ---------------- |
 | POST    | `/api/v1/auth/register`       | 公開*            |
 | POST    | `/api/v1/auth/login`          | 公開             |
-| GET     | `/api/v1/auth/me`             | セッション/トークン |
-| GET/POST/DELETE | `/api/v1/tokens`     | セッション/トークン |
-| GET     | `/api/v1/config`             | セッション/トークン |
-| GET/PUT | `/api/v1/settings`           | admin（PUT）      |
-| GET/PUT | `/api/v1/settings/model`     | セッション/トークン |
-| GET     | `/api/v1/models`              | セッション/トークン |
-| POST    | `/api/v1/inspect`             | scope `inspect`  |
-| POST    | `/api/v1/healing`            | scope `heal`     |
-| GET     | `/api/v1/metrics`             | セッション/トークン |
-| GET     | `/api/v1/logs`                | admin            |
-| GET/POST | `/api/v1/code/sessions`     | セッション/トークン |
-| GET     | `/api/v1/code/sessions/:id`   | セッション/トークン |
-| POST    | `/api/v1/code/sessions/:id/generate` | セッション/トークン |
-| POST    | `/api/v1/code/sessions/:id/apply`    | セッション/トークン |
-| GET/POST | `/api/v1/refactor/proposals` | セッション/トークン |
-| POST    | `/api/v1/settings/decision-test` | admin         |
+| GET     | `/api/v1/auth/me`             | セッション |
+| GET     | `/api/v1/config`              | セッション |
+| GET/PUT | `/api/v1/settings`            | セッション（PUT は管理者） |
+| GET/PUT | `/api/v1/settings/model`      | セッション |
+| GET     | `/api/v1/models`              | セッション |
+| POST    | `/api/v1/inspect`             | セッション |
+| POST    | `/api/v1/healing`             | セッション |
+| GET     | `/api/v1/metrics`             | セッション |
+| GET/POST | `/api/v1/code/sessions`      | セッション |
+| GET     | `/api/v1/code/sessions/:id`   | セッション |
+| POST    | `/api/v1/code/sessions/:id/generate` | セッション |
+| POST    | `/api/v1/code/sessions/:id/apply`    | セッション |
+| GET     | `/api/v1/refactor/proposals`  | セッション |
+| POST    | `/api/v1/settings/decision-test` | 管理者 |
 
-\* 登録トグルで制御されます（最初/管理者ユーザーは常に許可）。
-トークンは `Authorization: Bearer ouro_…` で送信します。エラーは統一形式
+\* 初回登録は許可されます。以降の登録は登録トグルで制御されます。
+上記は Ouroboros 内の認証条件です。ログインが `ouro_session` Cookie を発行します。エラーは統一形式
 `{ "error": { "code", "message" } }` で返されます。
 
 ---
@@ -288,7 +316,6 @@ GUI で「難易度判定」カードのバックエンドを **ローカル Lay
 - `/code/new` — 新規コードセッション作成
 - `/code/sessions/:id` — コードセッション詳細
 - `/refactor` — リファクタリング提案
-- `/tokens` — API トークン管理
 - `/settings` — 個人設定（AI モデル選択）
 - `/models` — システム共有モデルと難易度判定バックエンド
 - `/admin` — 管理者設定（登録トグル、ユーザー管理）

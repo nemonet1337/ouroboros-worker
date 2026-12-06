@@ -1,5 +1,6 @@
 import type { MessageBatch, ExecutionContext, ScheduledController } from "@cloudflare/workers-types";
-import { buildApp, makeTriggerHealing } from "./app";
+import { buildApp } from "./app";
+import { requireCloudflareAccess } from "./auth/cloudflare-access";
 import { buildContextFromBindings } from "./context";
 import { handleGuiEvents } from "./core/gui-events";
 import { runScheduledTick } from "./cron";
@@ -20,7 +21,6 @@ async function getApp(env: CloudflareBindings) {
   if (!cachedApp) {
     const config = configFromBindings(env);
     const ctx = await buildContextFromBindings(env);
-    // /assets/tailwind.css は static assets（run_worker_first = false）が先に配信する
     cachedApp = await buildApp(config, ctx, null);
   }
   return cachedApp;
@@ -28,7 +28,17 @@ async function getApp(env: CloudflareBindings) {
 
 export default {
   async fetch(request: Request, env: CloudflareBindings, ctx: ExecutionContext): Promise<Response> {
+    const denied = await requireCloudflareAccess(request, env);
+    if (denied) return denied;
+
     try {
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") &&
+          new URL(request.url).pathname === "/assets/tailwind.css") {
+        const asset = await env.ASSETS.fetch(request);
+        const response = new Response(asset.body, asset);
+        response.headers.set("cache-control", "private, no-cache");
+        return response;
+      }
       const app = await getApp(env);
       return await app.fetch(request, env, ctx);
     } catch (err: unknown) {

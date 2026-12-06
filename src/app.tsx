@@ -133,7 +133,7 @@ export async function buildApp(
   ctx: WorkerContext,
   /**
    * Tailwind CSS 文字列。Node は server.ts が読み渡す。
-   * Cloudflare は null（/assets/tailwind.css は static assets が先に配信するため Worker は到達しない）。
+   * Cloudflare は null（/assets/tailwind.css は静的アセットとして配信する）。
    */
   tailwindCss: string | null
 ): Promise<Hono> {

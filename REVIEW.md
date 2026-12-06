@@ -3,7 +3,7 @@
 ## What matters in this repository
 - Preserve tenant isolation: every query that reads or writes user data (SQLite or D1) must include `user_id`.
 - The AI gateway is `LlmGateway` (external REST providers: OpenAI / Anthropic / xAI / OpenRouter). Workers AI is not used. Never log or return API key values.
-- Auth is session-cookie **plus** scoped API tokens in `src/auth/`. Both must stay covered: sessions for the GUI, tokens (`Authorization: Bearer ouro_…`) for the API.
+- Protected GUI and API routes use `ouro_session` and application roles. Keep the optional Cloudflare Access JWT check in the Worker HTTP entry point, before app initialization. Docker, Queue, and Scheduled run independently of Access.
 - Platform bindings stay in `src/adapters/`; business logic talks to `src/ports/`. Keep `src/app.tsx`, `src/http/`, `src/ui/`, `src/db/`, `src/healing/`, `src/routing/` free of `node:fs` / `node:http` / `node:sqlite` imports (only `src/server.ts`, `src/env.ts`, and the Node adapters may use them).
 - `DbAdapter` has three implementations that must stay behaviourally aligned: `SqliteAdapter` (in-process), `RqliteAdapter` (HTTP, Docker db service), and `D1Adapter` (Cloudflare). New SQL must stay portable (single statement per call, no vendor-only functions).
 - Heavy scan/heal/code work runs in the serial queue or the serial `HealingLifecycle`, never directly in an HTTP handler. On Cloudflare that means the Queue consumer (Workflows are not used).

@@ -5,7 +5,7 @@
 🌐 **Japanese: [README.md](./README.md)**
 
 Ouroboros detects issues, uses an LLM to analyze and generate patches, and opens pull
-requests automatically — with authentication, multi-tenant API tokens, and structured logging.
+requests automatically — with session authentication and structured logging.
 
 **Dual target** — Node.js 24 (Docker / on-premises) is the primary deployment and
 Cloudflare Workers is the secondary one. The business logic is shared; only the
@@ -36,7 +36,7 @@ src/
 │   └── ai/       LlmGateway (4 providers) and decisions (Decisions API / Laya)
 ├── analytics/     AI usage accumulator and cost estimator
 ├── analyzers/     AI analysis engine (finding grouping, risk scoring)
-├── auth/          Authentication, sessions, API token management
+├── auth/          Authentication and session management
 ├── code/          Code session management, version tracking, caching
 ├── config/        Settings and per-language rules (10 languages)
 ├── db/            SQLite migrations (TS mirror + .sql)
@@ -167,13 +167,45 @@ npx wrangler secret put OPENAI_API_KEY     # another provider also works
 npm run deploy
 ```
 
-- `npm run deploy` runs `npm run build && wrangler deploy`. Tailwind CSS is copied to
-  `public/assets/tailwind.css` and served as a static asset (the Worker is never invoked).
+- `npm run deploy` builds the CSS, resolves the D1 configuration, and runs `wrangler deploy`.
+  `public/assets/tailwind.css` is served before the Worker by default.
 - With **Workers Builds**, set the Deploy command to `npm run deploy`. Wrangler's
   `[build] command` is intentionally absent because Workers Builds ignores it.
 - Migrations are applied by `wrangler d1 migrations apply` alone. `runMigrations()`
   (the TS mirror) only runs on Node boot and is never called on the Cloudflare path
   (`0013` contains a non-idempotent `ALTER TABLE` that fails on a double apply).
+
+### Protect a Worker with Cloudflare Access and WARP (optional)
+
+Access JWT verification is off by default. Docker and Node.js use `ouro_session`
+authentication. To enable Access verification, add these settings to your fork's `wrangler.toml`.
+
+```toml
+workers_dev = false
+preview_urls = false
+
+[vars]
+ACCESS_JWT_REQUIRED = "true"
+ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+ACCESS_AUD = "your-access-application-audience"
+ACCESS_ALLOWED_EMAIL = "owner@example.com" # Optional additional restriction
+
+[cache]
+enabled = false
+```
+
+Add `binding = "ASSETS"` and `run_worker_first = true` to the existing `[assets]`
+section to put CSS behind the Worker's JWT check as well. Protect the entire custom
+domain with Cloudflare Access. For a WARP-only deployment, restrict who can sign in,
+require Gateway device posture, and keep OPTIONS bypass disabled. Protected pages
+and APIs still require an Ouroboros session and the appropriate application role.
+
+To leave Access verification off, omit all `ACCESS_*` variables or set only
+`ACCESS_JWT_REQUIRED = "false"`. The Worker rejects partial or invalid configuration.
+For a WARP-only deployment, set the deploy command to
+`npm run deploy -- --var ACCESS_JWT_REQUIRED:true` so that missing `[vars]` causes
+the Worker to reject requests. After releasing, verify that pages, APIs, and CSS work
+on WARP and that disconnecting WARP blocks access even with an existing session.
 
 ### AI models
 
@@ -222,8 +254,8 @@ files is controlled by `localFileSelection` (`false` restores the old text-model
 
 - **Self-healing loop** — scan → AI analysis and grouping → AI fix + verification → PR →
   escalation Issue (only for groups that could not be auto-fixed).
-- **Auth and multi-tenancy** — email/password (WebCrypto PBKDF2), httpOnly sessions, and
-  expirable, scoped **API tokens** (`read` / `inspect` / `heal` / `admin`).
+- **Auth and multi-tenancy** — email/password (WebCrypto PBKDF2), HttpOnly session cookies,
+  and application user roles.
 - **Registration control** — admin toggle; the first user is the admin.
 - **Telemetry** — structured logs on stdout / Workers Logs; prompt cache hits show in the
   heal history.
@@ -256,25 +288,24 @@ Machine-readable: `GET /api/v1/openapi.json`.
 | ------ | --------------------------- | ------------------ |
 | POST   | `/api/v1/auth/register`     | public*            |
 | POST   | `/api/v1/auth/login`        | public             |
-| GET    | `/api/v1/auth/me`           | session/token      |
-| GET/POST/DELETE | `/api/v1/tokens`   | session/token      |
-| GET    | `/api/v1/config`            | session/token      |
-| GET/PUT | `/api/v1/settings`         | admin (PUT)        |
-| GET/PUT | `/api/v1/settings/model`   | session/token      |
-| GET    | `/api/v1/models`            | session/token      |
-| POST   | `/api/v1/inspect`           | scope `inspect`    |
-| POST   | `/api/v1/healing`           | scope `heal`       |
-| GET    | `/api/v1/metrics`           | session/token      |
-| GET    | `/api/v1/logs`              | admin              |
-| GET/POST | `/api/v1/code/sessions`   | session/token      |
-| GET    | `/api/v1/code/sessions/:id` | session/token      |
-| POST   | `/api/v1/code/sessions/:id/generate` | session/token |
-| POST   | `/api/v1/code/sessions/:id/apply`    | session/token |
-| GET/POST | `/api/v1/refactor/proposals` | session/token   |
-| POST   | `/api/v1/settings/decision-test` | admin          |
+| GET    | `/api/v1/auth/me`           | session |
+| GET    | `/api/v1/config`            | session |
+| GET/PUT | `/api/v1/settings`         | session (admin for PUT) |
+| GET/PUT | `/api/v1/settings/model`   | session |
+| GET    | `/api/v1/models`            | session |
+| POST   | `/api/v1/inspect`           | session |
+| POST   | `/api/v1/healing`           | session |
+| GET    | `/api/v1/metrics`           | session |
+| GET/POST | `/api/v1/code/sessions`   | session |
+| GET    | `/api/v1/code/sessions/:id` | session |
+| POST   | `/api/v1/code/sessions/:id/generate` | session |
+| POST   | `/api/v1/code/sessions/:id/apply`    | session |
+| GET    | `/api/v1/refactor/proposals` | session |
+| POST   | `/api/v1/settings/decision-test` | admin |
 
-\* Gated by the registration toggle (the first/admin user is always allowed).
-Tokens are sent as `Authorization: Bearer ouro_…`. Errors use the unified shape
+\* The first registration is allowed. Later registrations depend on the registration toggle.
+The table describes Ouroboros authentication. Login issues the `ouro_session` cookie.
+Errors use the unified shape
 `{ "error": { "code", "message" } }`.
 
 ---
@@ -288,7 +319,6 @@ Tokens are sent as `Authorization: Bearer ouro_…`. Errors use the unified shap
 - `/code/new` — create a code session
 - `/code/sessions/:id` — code session detail
 - `/refactor` — refactoring proposals
-- `/tokens` — API token management
 - `/settings` — personal settings (AI model)
 - `/models` — system-wide model roles and the difficulty-decision backend
 - `/admin` — admin settings (registration toggle, user management)
