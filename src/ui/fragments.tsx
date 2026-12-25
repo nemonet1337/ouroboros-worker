@@ -698,7 +698,14 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
 
   // ── モデル料金パネル ──────────────────────────────────────────────────────
   app.get("/model-pricing", async (c) => {
-    const id = (c.req.query("model") || c.req.query("embeddingModel") || "").trim();
+    const id = (
+      c.req.query("model") ||
+      c.req.query("efficiencyModel") ||
+      c.req.query("performanceModel") ||
+      c.req.query("embedModel") ||
+      c.req.query("embeddingModel") ||
+      ""
+    ).trim();
     if (!id) return c.html(<ModelPricingPanel />);
     let models: AiModelInfo[] = [];
     try {
@@ -707,7 +714,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
       models = [];
     }
     const found = models.find((m) => m.value === id);
-    return c.html(<ModelPricingPanel model={found ?? { value: id, label: id, provider: ports.ai.name }} query={id} />);
+    return c.html(<ModelPricingPanel model={found} query={id} hasCatalog={models.length > 0} />);
   });
 
   // ── プロファイル ──────────────────────────────────────────────────────────

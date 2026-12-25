@@ -6,16 +6,17 @@ function formatPrice(price: number, currency: string): string {
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: currency || "USD",
-      maximumFractionDigits: 4,
+      maximumFractionDigits: 10,
     }).format(price);
   } catch {
     return `$${price}`;
   }
 }
 
-export const ModelPricingPanel: FC<{ model?: AiModelInfo | null; query?: string }> = ({
+export const ModelPricingPanel: FC<{ model?: AiModelInfo | null; query?: string; hasCatalog?: boolean }> = ({
   model,
   query,
+  hasCatalog,
 }) => {
   return (
     <div class="card card-glass shadow-lg">
@@ -28,7 +29,9 @@ export const ModelPricingPanel: FC<{ model?: AiModelInfo | null; query?: string 
         {!model ? (
           <p class="text-sm opacity-60">
             {query
-              ? `「${query}」のカタログ情報を取得できませんでした。保存はできますが、単価は未公開です。`
+              ? hasCatalog
+                ? `「${query}」は取得済みのカタログにありません。候補からモデルを選び直してください。`
+                : "モデルカタログを取得できませんでした。接続先と API キーの設定を確認してください。"
               : "左のモデルを選ぶと、プロバイダカタログから単価を取得して表示します。"}
           </p>
         ) : (

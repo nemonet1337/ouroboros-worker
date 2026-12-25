@@ -293,7 +293,12 @@ export class LlmGateway implements AiProvider {
       return this.#modelsCache.models;
     }
     const models = await this.fetchProviderModels();
-    this.#modelsCache = { at: now, models };
+    const hasOpenRouter = providerEntry("openrouter", this.opts)?.key;
+    const complete = !hasOpenRouter || (
+      models.some((m) => m.provider === "openrouter" && m.task === "Text Generation") &&
+      models.some((m) => m.provider === "openrouter" && m.task === "Text Embeddings")
+    );
+    if (models.length && complete) this.#modelsCache = { at: now, models };
     return models;
   }
 
@@ -370,8 +375,9 @@ export class LlmGateway implements AiProvider {
 
     const openrouter = providerEntry("openrouter", this.opts);
     if (openrouter?.key) {
+      // Both catalog endpoints are public. Keep credentials for inference requests.
       jobs.push(
-        this.getJson(`${openrouter.baseUrl}/models`, openrouter.key, {}, openrouter.timeoutMs)
+        this.getJson(`${openrouter.baseUrl}/models`, undefined, {}, openrouter.timeoutMs)
           .then((json) => {
             const data = (json as { data?: OpenRouterModel[] })?.data ?? [];
             return mapOpenRouterModels(data);
@@ -379,17 +385,10 @@ export class LlmGateway implements AiProvider {
           .catch(() => [])
       );
       jobs.push(
-        this.getJson(`${openrouter.baseUrl}/embeddings/models`, openrouter.key, {}, openrouter.timeoutMs)
+        this.getJson(`${openrouter.baseUrl}/embeddings/models`, undefined, {}, openrouter.timeoutMs)
           .then((json) => {
-            const data = (json as { data?: Array<{ id?: string; name?: string }> })?.data ?? [];
-            return data
-              .filter((m) => typeof m.id === "string")
-              .map<AiModelInfo>((m) => ({
-                value: `openrouter/${m.id}`,
-                label: m.name ?? (m.id as string),
-                provider: "openrouter",
-                task: "Text Embeddings",
-              }));
+            const data = (json as { data?: OpenRouterModel[] })?.data ?? [];
+            return mapOpenRouterModels(data, "Text Embeddings");
           })
           .catch(() => [])
       );
@@ -401,13 +400,13 @@ export class LlmGateway implements AiProvider {
 
   private async getJson(
     url: string,
-    key: string,
+    key: string | undefined,
     extraHeaders: Record<string, string>,
     timeoutMs: number
   ): Promise<unknown> {
     const res = await withTimeout(
       fetch(url, {
-        headers: { Authorization: `Bearer ${key}`, ...extraHeaders },
+        headers: key ? { Authorization: `Bearer ${key}`, ...extraHeaders } : extraHeaders,
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       }),
@@ -456,7 +455,7 @@ interface OpenRouterModel {
   pricing?: { prompt?: string | number; completion?: string | number };
 }
 
-function mapOpenRouterModels(data: OpenRouterModel[]): AiModelInfo[] {
+function mapOpenRouterModels(data: OpenRouterModel[], task: "Text Generation" | "Text Embeddings" = "Text Generation"): AiModelInfo[] {
   const out: AiModelInfo[] = [];
   for (const m of data) {
     if (typeof m.id !== "string") continue;
@@ -478,7 +477,7 @@ function mapOpenRouterModels(data: OpenRouterModel[]): AiModelInfo[] {
       value,
       label: m.name ?? m.id,
       provider: "openrouter",
-      task: "Text Generation",
+      task,
       pricing,
       contextWindow: typeof m.context_length === "number" ? m.context_length : undefined,
     });
