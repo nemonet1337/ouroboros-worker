@@ -387,15 +387,8 @@ export class LlmGateway implements AiProvider {
       jobs.push(
         this.getJson(`${openrouter.baseUrl}/embeddings/models`, undefined, {}, openrouter.timeoutMs)
           .then((json) => {
-            const data = (json as { data?: Array<{ id?: string; name?: string }> })?.data ?? [];
-            return data
-              .filter((m) => typeof m.id === "string")
-              .map<AiModelInfo>((m) => ({
-                value: `openrouter/${m.id}`,
-                label: m.name ?? (m.id as string),
-                provider: "openrouter",
-                task: "Text Embeddings",
-              }));
+            const data = (json as { data?: OpenRouterModel[] })?.data ?? [];
+            return mapOpenRouterModels(data, "Text Embeddings");
           })
           .catch(() => [])
       );
@@ -462,7 +455,7 @@ interface OpenRouterModel {
   pricing?: { prompt?: string | number; completion?: string | number };
 }
 
-function mapOpenRouterModels(data: OpenRouterModel[]): AiModelInfo[] {
+function mapOpenRouterModels(data: OpenRouterModel[], task: "Text Generation" | "Text Embeddings" = "Text Generation"): AiModelInfo[] {
   const out: AiModelInfo[] = [];
   for (const m of data) {
     if (typeof m.id !== "string") continue;
@@ -484,7 +477,7 @@ function mapOpenRouterModels(data: OpenRouterModel[]): AiModelInfo[] {
       value,
       label: m.name ?? m.id,
       provider: "openrouter",
-      task: "Text Generation",
+      task,
       pricing,
       contextWindow: typeof m.context_length === "number" ? m.context_length : undefined,
     });
