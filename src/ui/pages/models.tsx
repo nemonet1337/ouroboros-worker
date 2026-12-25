@@ -108,7 +108,6 @@ export const ModelsPage: FC<ModelsPageProps> = ({
   ].some((model) => model && providerOfModel(model) !== apiEndpoint);
   const preview =
     models.find((m) => m.value === (selectedModel || routing.efficiencyModel)) ??
-    models.find((m) => m.value === routing.embedModel) ??
     null;
 
   const valueOf = (role: RoleCard) =>
@@ -440,7 +439,7 @@ export const ModelsPage: FC<ModelsPageProps> = ({
 
         <div class="xl:col-span-1 xl:sticky xl:top-20">
           <div id="model-pricing">
-            <ModelPricingPanel model={preview} query={selectedModel || routing.efficiencyModel} />
+            <ModelPricingPanel model={preview} hasCatalog={models.length > 0} query={selectedModel || routing.efficiencyModel} />
           </div>
         </div>
       </div>
