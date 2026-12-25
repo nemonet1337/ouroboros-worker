@@ -3,9 +3,10 @@ main = "src/worker.tsx"
 compatibility_date = "2026-10-10"
 compatibility_flags = ["nodejs_compat"]
 
+workers_dev = false
+preview_urls = false
+
 # Access JWT 検証は既定で無効。利用するフォークの設定例:
-# workers_dev = false
-# preview_urls = false
 # [vars]
 # ACCESS_JWT_REQUIRED = "true"
 # ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"

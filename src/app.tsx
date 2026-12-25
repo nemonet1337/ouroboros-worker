@@ -157,21 +157,10 @@ export async function buildApp(
 
   const requireAuthMiddleware = async (c: Context<EnvWithIdentity>, next: Next) => {
     const sid = getCookie(c, SESSION_COOKIE);
-    if (!sid) {
-      const next_ =
-        c.req.path !== "/login"
-          ? c.req.path + (c.req.query() ? "?" + new URLSearchParams(c.req.query()).toString() : "")
-          : "";
-      const redirect = next_ ? `/login?next=${encodeURIComponent(next_)}` : "/login";
-      return c.redirect(redirect, 302);
-    }
-    const user = await ctx.auth.resolveSession(sid);
+    const user = sid ? await ctx.auth.resolveSession(sid) : null;
     if (!user) {
-      const next_ =
-        c.req.path !== "/login"
-          ? c.req.path + (c.req.query() ? "?" + new URLSearchParams(c.req.query()).toString() : "")
-          : "";
-      const redirect = next_ ? `/login?next=${encodeURIComponent(next_)}` : "/login";
+      const nextPath = c.req.path + new URL(c.req.url).search;
+      const redirect = c.req.path === "/login" ? "/login" : `/login?next=${encodeURIComponent(nextPath)}`;
       return c.redirect(redirect, 302);
     }
     c.set("identity", { user, scopes: "admin" });
