@@ -15,7 +15,7 @@ Ouroboros は問題を検出し、LLM が解析してパッチを生成、Pull R
 - **Cloudflare**: D1 + Queues + static assets。AI は同じ `LlmGateway`（`fetch` は Workers でも動く）
 
 > **AI ゲートウェイ**では、生成用のキーを `API_KEY` に設定し、`API_ENDPOINT` で接続先を選びます。
-> リポジトリへの接続は GitHub／GitLab OAuth または `GITHUB_TOKEN` を使います。
+> リポジトリへの接続は GitHub／GitLab OAuth、GitHub App または `GITHUB_TOKEN` を使います。
 
 ---
 
@@ -64,7 +64,7 @@ src/
 | ポート          | Node / Docker                    | Cloudflare Worker              |
 | --------------- | -------------------------------- | ------------------------------ |
 | `DbAdapter`     | `node:sqlite`（プロセス内臓）または `rqlite`（別コンテナ） | D1（`D1Adapter`）              |
-| `QueueAdapter`  | インメモリ逐次キュー（`MemoryQueue`） | CF Queues（`CfQueueAdapter`） |
+| `QueueAdapter`  | DB 永続キュー（`DeliveryQueue`） | Cloudflare Queues |
 | `AiProvider`    | `LlmGateway`（OpenAI / Anthropic / xAI / OpenRouter） | 同じ `LlmGateway` |
 | `VcsProvider`   | GitHub / GitLab (fetch)          | GitHub / GitLab (fetch)                 |
 | `HealingRunner` | `RepoRunner`（同一プロセス内、GitHub / GitLab REST API） | 同じ `RepoRunner` |
@@ -110,6 +110,11 @@ Laya で認証が必要な場合は `LAYA_API_KEY` から `DECISION_MODEL_API_KE
 OpenAI の生成には現在 API キーを使います。Cloudflare Workers の OpenAI OAuth は
 リモートホスト向けの ChatGPT プラン連携が承認されてから追加する予定です。
 [OpenAI の連携ガイド](https://developers.openai.com/siwc/token-sharing-open-source)
+
+#### 修復ジョブと認証の運用
+
+[運用手順](RELIABILITY.md)に GitHub App、OAuth 鍵の移行、DB マイグレーション、
+Dry Run、Draft PR、障害復旧、ローカル契約テストをまとめています。
 
 #### GitHub／GitLab のリポジトリ OAuth
 
@@ -281,9 +286,8 @@ GUI で「難易度判定」カードのバックエンドを **ローカル Lay
 - **登録制御** — 公開登録の管理者トグル。最初に登録したユーザーが管理者になります。
 - **テレメトリ** — 構造化ログは stdout / Workers Logs。プロンプトキャッシュのヒット量も heal 履歴に表示。
 - **非同期オーケストレーション** — GUI イベントは非同期キューで処理
-  （Node: インメモリ逐次キュー、Cloudflare: CF Queues）。
-  失敗時は指数バックオフで 3 回リトライし、その後はログ出力。未処理はプロセス停止で
-  失われますが、`healing_runs.status` / `code_sessions.status` で再実行できます。
+  （Node は SQLite / rqlite、Cloudflare は Queues）。再試行条件と保持期間は
+  [修復ジョブの運用手順](RELIABILITY.md)を参照してください。
 - **レート制限** — 固定窗口のインメモリリミッタ。
 - **コードインスペクション** — AI スコアリングエンジンを `POST /api/v1/inspect` で提供。
   6 次元（セキュリティ / パフォーマンス / 冗長性 / 可読性 / 設計 / 正確性）の重み付きスコアを、
@@ -385,7 +389,7 @@ dry-run は認証不要なので Cloudflare シークレットは不要です。
 - 判定結果の `score` は level index 0 起点の確率重み平均なので、全バックエンドで +1 正規化しています。
 - Laya は >20 選択の `choice` が弱点です。ファイル選択は `noul` のバッチ判定で回避しています。
 - `/v1/systemone/batch` は laya-serve 0.3.22+ が必要です。古い version では 404 → フォールバック。
-- インメモリキューはプロセス再起動で未実行イベントを失います（Cloudflare は CF Queues が保持）。
+- 外部への書き込み中に停止した場合、再実行前にブランチ、PR、Issue の状態を確認してください。
 - ローカル DLQ は存在しません（Cloudflare は `ouroboros-dlq` を使用）。
 - キーは `.env` / Worker secret のみ運用のため GUI からのキー追加は不可です。キー変更は再起動が必要です。
 

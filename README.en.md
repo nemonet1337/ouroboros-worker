@@ -65,7 +65,7 @@ src/
 | Port            | Node / Docker                       | Cloudflare Worker            |
 | --------------- | ----------------------------------- | ---------------------------- |
 | `DbAdapter`     | `node:sqlite` (in-process) or `rqlite` (separate container) | D1 (`D1Adapter`)             |
-| `QueueAdapter`  | In-memory serial queue (`MemoryQueue`) | CF Queues (`CfQueueAdapter`) |
+| `QueueAdapter`  | DB-backed serial queue (`DeliveryQueue`) | Cloudflare Queues |
 | `AiProvider`    | `LlmGateway` (OpenAI / Anthropic / xAI / OpenRouter) | the same `LlmGateway` |
 | `VcsProvider`   | GitHub / GitLab (fetch)             | GitHub / GitLab (fetch)               |
 | `HealingRunner` | `RepoRunner` (in-process, GitHub / GitLab REST APIs) | the same `RepoRunner` |
@@ -285,10 +285,9 @@ files is controlled by `localFileSelection` (`false` restores the old text-model
 - **Registration control** — admin toggle; the first user is the admin.
 - **Telemetry** — structured logs on stdout / Workers Logs; prompt cache hits show in the
   heal history.
-- **Async orchestration** — GUI events are processed asynchronously (Node: in-memory serial
-  queue, Cloudflare: CF Queues). Failures retry with exponential backoff up to 3 times,
-  then log. Unprocessed events are lost on shutdown but recoverable via
-  `healing_runs.status` / `code_sessions.status`.
+- **Async orchestration** — GUI events are processed asynchronously (SQLite or rqlite
+  on Node, Cloudflare Queues on Workers). Node persists delivery leases, retries transient
+  failures with backoff and removes terminal payloads. See [operations notes](RELIABILITY.md).
 - **Rate limiting** — fixed window in-memory limiter.
 - **Code inspection** — AI scoring via `POST /api/v1/inspect`. Weighted scores across
   6 dimensions (security / performance / redundancy / readability / design / correctness),
@@ -398,8 +397,8 @@ no authentication, so no Cloudflare secrets are required in CI.
   `noul` scoring.
 - `/v1/systemone/batch` requires laya-serve 0.3.22+. Older versions return 404 and trigger
   the fallback.
-- The in-memory queue loses unprocessed events on restart (Cloudflare keeps them in CF Queues).
-- There is no local DLQ (log output only; Cloudflare uses the `ouroboros-dlq` queue).
+- Check branches, PRs and issues before resuming a job interrupted during publication.
+- Node keeps terminal delivery metadata for seven days. Cloudflare uses `ouroboros-dlq`.
 - Keys only live in `.env` / Worker secrets, so the GUI cannot add one; changing keys
   requires a restart.
 
