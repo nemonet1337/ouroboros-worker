@@ -1,3 +1,4 @@
+import { classify, HealingError } from "../core/errors";
 import {
   DEFAULT_EMBEDDING_MODEL,
   DEFAULT_TEXT_MODEL,
@@ -68,9 +69,9 @@ function providerEntry(provider: string, opts: LlmGatewayOptions): ProviderEntry
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, _message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), ms);
+    const timer = setTimeout(() => reject(new HealingError("timeout")), ms);
     promise.then(
       (v) => {
         clearTimeout(timer);
@@ -246,7 +247,8 @@ export class LlmGateway implements AiProvider {
       "request timed out"
     );
     if (!res.ok) {
-      throw new Error(`${url} failed: ${res.status}`);
+      const body = await res.json().catch(() => null) as { error?: { code?: unknown } } | null;
+      throw new HealingError(classify({ status: res.status, code: body?.error?.code }));
     }
     return res.json();
   }
@@ -414,7 +416,8 @@ export class LlmGateway implements AiProvider {
       "model listing timed out"
     );
     if (!res.ok) {
-      throw new Error(`${url} failed: ${res.status}`);
+      const body = await res.json().catch(() => null) as { error?: { code?: unknown } } | null;
+      throw new HealingError(classify({ status: res.status, code: body?.error?.code }));
     }
     return res.json();
   }

@@ -1,3 +1,4 @@
+import { safeMessage } from "../core/errors";
 import type { ReasoningEffort, RoutingConfig } from "../config/routing";
 import { isDecisionCapableModel } from "../config/routing";
 import type { AiClefQuestion, AiProvider } from "./types";
@@ -193,7 +194,7 @@ export async function resolveDecision(opts: ResolveDecisionOptions): Promise<Res
     } catch (err) {
       console.warn(
         "[router] local decision backend unavailable, falling back to remote:",
-        err instanceof Error ? err.message : err
+        safeMessage(err)
       );
     }
   }
@@ -217,7 +218,7 @@ export async function resolveDecision(opts: ResolveDecisionOptions): Promise<Res
   } catch (err) {
     console.warn(
       "[router] decision failed, using efficiency tier:",
-      err instanceof Error ? err.message : err
+      safeMessage(err)
     );
     return { answers: null, backend: "remote", available: false };
   }

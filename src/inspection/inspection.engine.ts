@@ -1,3 +1,4 @@
+import { classify, retryDelay, safeMessage } from "../core/errors";
 import { createPatch } from "diff";
 import type { AiProvider } from "../ai/types";
 import {
@@ -93,7 +94,7 @@ const BATCH_CHAR_BUDGET = 24_000;
 const PROMPT_TOO_LARGE = /maximum context length|context length|too long|token limit|prompt is too/i;
 
 function isPromptTooLarge(err: unknown): boolean {
-  return PROMPT_TOO_LARGE.test(err instanceof Error ? err.message : String(err));
+  return classify(err) === "context_length" || PROMPT_TOO_LARGE.test(err instanceof Error ? err.message : String(err));
 }
 
 // ─── Engine ───────────────────────────────────────────────────────────────────
@@ -273,7 +274,7 @@ export class InspectionEngine {
         return await this.callAIOnce(request);
       } catch (err) {
         if (request.files.length === 1 || !isPromptTooLarge(err)) throw err;
-        console.warn("[InspectionEngine] batched analysis failed, falling back per-file:", err);
+        console.warn("[InspectionEngine] batched analysis failed, falling back per-file:", safeMessage(err));
       }
     }
 
@@ -288,7 +289,8 @@ export class InspectionEngine {
         if (fileOut.summary) summaries.push(fileOut.summary);
       } catch (err) {
         lastError = err;
-        console.error(`[InspectionEngine] file analysis failed for ${file.path}:`, err);
+        if (retryDelay(classify(err), 0) === undefined) throw err;
+        console.error(`[InspectionEngine] file analysis failed for ${file.path}:`, safeMessage(err));
       }
     }
 
@@ -324,7 +326,7 @@ files.length MUST be ${request.files.length}.${functionsHint}`;
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.config.ai.maxRetries; attempt++) {
       if (attempt > 0) {
-        await sleep(1000 * attempt);
+        await sleep(retryDelay(classify(lastError), attempt - 1) ?? 0);
         console.warn(`[InspectionEngine] retry ${attempt}/${this.config.ai.maxRetries}`);
       }
       try {
@@ -340,7 +342,8 @@ files.length MUST be ${request.files.length}.${functionsHint}`;
         return parsed;
       } catch (err) {
         lastError = err;
-        console.error(`[InspectionEngine] attempt ${attempt + 1} failed:`, err);
+        if (retryDelay(classify(err), 0) === undefined) throw err;
+        console.error(`[InspectionEngine] attempt ${attempt + 1} failed:`, safeMessage(err));
       }
     }
     throw lastError;

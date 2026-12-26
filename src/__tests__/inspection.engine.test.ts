@@ -199,8 +199,8 @@ describe("InspectionEngine.inspect", () => {
       ],
     });
     await expect(engine.inspect(req)).rejects.toThrow("Insufficient AI Gateway credits");
-    // 批量の 2 試行で打ち切る（per-file 再降格なら +12 回になる）
-    expect(mockComplete).toHaveBeenCalledTimes(2);
+    // 利用枠不足は再試行もファイル別の再送もしない。
+    expect(mockComplete).toHaveBeenCalledTimes(1);
   });
 
   it("falls back per file when the batch prompt is too large", async () => {

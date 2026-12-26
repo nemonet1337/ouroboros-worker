@@ -1,3 +1,4 @@
+import { safeMessage } from "../core/errors";
 import { decideLayaBatch } from "../ai/decisions";
 import { FILE_PICK_MAX, LAYA_FILE_BATCH_LIMIT } from "../config/deployment";
 import { DEFAULT_ROUTING_CONFIG } from "../config/routing";
@@ -111,7 +112,7 @@ async function pickFilesByLaya(opts: {
   } catch (err) {
     console.warn(
       "[retrieval] local file selection failed, using text model:",
-      err instanceof Error ? err.message : err
+      safeMessage(err)
     );
     return { picked: [], needsFallback: true };
   }
@@ -159,7 +160,7 @@ export async function pickFilesByLuna(opts: {
       reasoningEffort: DEFAULT_ROUTING_CONFIG.efficiencyEffort,
     });
   } catch (err) {
-    console.warn("[retrieval] file selection failed:", err instanceof Error ? err.message : err);
+    console.warn("[retrieval] file selection failed:", safeMessage(err));
     return { picked: [], needsFallback: true };
   }
 

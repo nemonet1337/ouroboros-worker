@@ -1,3 +1,4 @@
+import { safeMessage } from "./errors";
 import type { GuiEvent } from "./events";
 
 export interface EventDispatcherOptions {
@@ -52,12 +53,12 @@ export class EventDispatcher {
             break;
           } catch (err) {
             if (attempt >= EventDispatcher.MAX_RETRIES) {
-              console.error("[queue] event failed after retries:", event.type, err);
+              console.error("[queue] event failed after retries:", event.type, safeMessage(err));
               break;
             }
             console.warn(
               `[queue] event failed (attempt ${attempt}/${EventDispatcher.MAX_RETRIES}):`,
-              err instanceof Error ? err.message : err
+              safeMessage(err)
             );
             await new Promise((r) => setTimeout(r, Math.pow(2, attempt) * 100));
           }

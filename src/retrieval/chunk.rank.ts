@@ -1,3 +1,4 @@
+import { safeMessage } from "../core/errors";
 import { MAX_RANKED_CHUNKS } from "../config/deployment";
 import type { AiProvider } from "../ai/types";
 import { chunkFile, type ChunkKind, type CodeChunk } from "./chunker";
@@ -64,7 +65,7 @@ export async function rankChunks(opts: {
   try {
     vectors = await embed(candidates.map((c) => c.chunk.text), opts.embedModel);
   } catch (err) {
-    console.warn("[retrieval] embedding failed:", err instanceof Error ? err.message : err);
+    console.warn("[retrieval] embedding failed:", safeMessage(err));
     return [];
   }
   if (vectors.length !== candidates.length) return [];

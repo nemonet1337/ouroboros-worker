@@ -1,3 +1,4 @@
+import { safeMessage } from "./errors";
 import { FindingGroup, StaticAnalysisFinding, DependencyFinding } from "../types";
 import type { VcsProvider } from "../core/vcs";
 
@@ -34,7 +35,7 @@ export class FixCache {
         if (match?.[1]) this.cachedHashes.add(match[1]);
       }
     } catch (err) {
-      console.warn("[FixCache] failed to load cache:", err instanceof Error ? err.message : err);
+      console.warn("[FixCache] failed to load cache:", safeMessage(err));
     }
   }
 
@@ -54,7 +55,7 @@ export class FixCache {
       await this.vcs.updateIssue(number, { state: "closed" });
       this.cachedHashes.add(hash);
     } catch (err) {
-      console.error("[FixCache] failed to record:", err);
+      console.error("[FixCache] failed to record:", safeMessage(err));
     }
   }
 

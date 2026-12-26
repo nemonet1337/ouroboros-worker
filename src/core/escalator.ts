@@ -1,3 +1,4 @@
+import { safeMessage } from "./errors";
 import { FindingGroup } from "../types";
 import type { VcsProvider } from "../core/vcs";
 
@@ -68,7 +69,7 @@ ${findingsSample}
         assignees: this.assignees,
       });
     } catch (err) {
-      console.error("[Escalator] failed to create issue:", err);
+      console.error("[Escalator] failed to create issue:", safeMessage(err));
     }
   }
 }

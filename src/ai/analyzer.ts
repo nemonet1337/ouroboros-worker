@@ -1,3 +1,4 @@
+import { safeMessage } from "../core/errors";
 import {
   AnalysisResult,
   AllFindings,
@@ -142,7 +143,7 @@ ${codeContext}` : ""}`;
         estimatedFixTime: parsed.estimatedFixTime,
       };
     } catch (err) {
-      console.error("[AIAnalyzer] AI call failed, using fallback:", err);
+      console.error("[AIAnalyzer] AI call failed, using fallback:", safeMessage(err));
       return this.fallback(findings);
     }
   }
