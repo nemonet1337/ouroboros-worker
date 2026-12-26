@@ -1,4 +1,5 @@
-﻿import type { GuiEvent } from "./events";
+import { safeMessage } from "./errors";
+import type { GuiEvent } from "./events";
 import type { WorkerContext } from "../context";
 import { HealingRunRepository, InspectionRepository, SettingsRepository } from "../db/repositories";
 import { getRoutingConfig, parseRepositoryUrl, parseSelectedRepo, repositoryUrl } from "../config/settings.keys";
@@ -8,17 +9,17 @@ import { mergeHealingSummary, parseHealingSummary } from "../healing/summary";
 import { runHealingLifecycle } from "../healing/lifecycle";
 
 /**
- * GUI 起点イベントの処理。Node の EventDispatcher（逐次）または
+ * GUI 起点イベントの処理。Node の DeliveryQueue（逐次）または
  * Cloudflare の Queue consumer から呼ばれる。ctx は呼び出し側が
  * buildContext / buildContextFromBindings で組み立てたものを使う。
- * 恒久エラーは投げっぱなしにせずログに残して次のイベントへ進む。
+ * 配送に失敗した場合は呼び出し側が再試行の要否を判断する。
  */
-export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerContext): Promise<void> {
+export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerContext, attempt = 1): Promise<void> {
   const log = baseContext.logger.child("queue");
 
   for (const event of events) {
     try {
-      const ctx = await baseContext.withRepository?.() ?? baseContext;
+      const ctx = await baseContext.withRepository?.(true) ?? baseContext;
       const selected = repositoryUrl(ctx.currentRepo);
       switch (event.type) {
         case "healing.requested": {
@@ -30,7 +31,13 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
           if (ctx.repositoryClient) {
             const runs = new HealingRunRepository(ctx.ports.db);
             const run = await runs.find(runId);
-            if (!run || run.status === "canceled") break;
+            if (!run || !["queued", "running", "scanning", "analyzing", "fixing"].includes(run.status)) break;
+            if (run.status === "fixing" && attempt > 1 && run.workflow_id === event.id) {
+              await runs.update(runId, {
+                status: "failed", summary: mergeHealingSummary(run.summary, { error: "修復が中断されました。ブランチと PR を確認してください。" }),
+              });
+              break;
+            }
             if (!selected || parseHealingSummary(run.summary).repoUrl !== selected || event.payload.repoUrl !== selected) {
               await runs.update(runId, {
                 status: "failed",
@@ -45,7 +52,7 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
           });
           await runHealingLifecycle(
             {
-              runId,
+              runId, eventId: event.id, attempt,
               dryRun: Boolean(event.payload.dryRun),
               trigger: String(event.payload.trigger ?? "gui"),
               phase: event.payload.phase === "fix" ? "fix" : "analyze",
@@ -67,7 +74,7 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
           if (ctx.repositoryClient) {
             const inspections = new InspectionRepository(ctx.ports.db);
             const row = await inspections.find(inspectionId, userId);
-            if (!row || row.status === "canceled") break;
+            if (!row || ["canceled", "completed", "failed"].includes(row.status)) break;
             const target = row.target && (parseRepositoryUrl(row.target) ?? parseSelectedRepo(row.target));
             if (!selected || !target || repositoryUrl(target) !== selected ||
                 (event.payload.repoUrl && event.payload.repoUrl !== selected)) {
@@ -78,6 +85,7 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
             }
           }
           await runInspectionPipeline({
+            attempt,
             ctx,
             log,
             inspectionId,
@@ -93,11 +101,15 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
             await log.error("codegen.requested missing sessionId/userId", {});
             continue;
           }
+          const [session] = await ctx.ports.db.query<{ status: string }>(
+            "SELECT status FROM code_sessions WHERE id=? AND user_id=?", [sessionId, userId]);
+          if (session?.status !== "generating") break;
           const settings = new SettingsRepository(ctx.ports.db);
           const manager = new CodeSessionManager(ctx.ports.db, ctx.ports.runner);
           // モデルが明示されていれば判定を飛ばす。未指定なら Runner 側で判定する。
           const model = typeof event.payload.model === "string" ? event.payload.model : undefined;
           await manager.generate(sessionId, userId, {
+            attempt,
             model,
             routing: await getRoutingConfig(settings),
             ...(model ? { modelOverride: true } : {}),
@@ -109,8 +121,9 @@ export async function handleGuiEvents(events: GuiEvent[], baseContext: WorkerCon
           await log.info("processed gui event", { type: event.type, id: event.id });
       }
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = safeMessage(err);
       await log.error("gui event failed", { type: event.type, reason });
+      throw err;
     }
   }
 }

@@ -1,3 +1,5 @@
+import { allowedPath } from "../code/verifier";
+import { retryJob, safeMessage } from "../core/errors";
 import { getRoutingConfig } from "../config/settings.keys";
 import { SettingsRepository } from "../db/repositories";
 /**
@@ -47,6 +49,7 @@ export function detectLanguage(paths: string[]): Language {
 }
 
 export interface RunAnalysisOptions {
+  attempt?: number;
   ctx: WorkerContext;
   log: Logger;
   inspectionId: string;
@@ -82,7 +85,7 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
 
     let files: Array<{ path: string; content: string }> = [];
     try {
-      const repo = await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES * 8) ?? [];
+      const repo = (await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES * 8) ?? []).filter(f => allowedPath(f.path));
       const byPath = new Map(repo.map((f) => [f.path, f.content]));
       const routing = await getRoutingConfig(new SettingsRepository(ctx.ports.db));
       const selected = await selectPathsForAnalysis({
@@ -109,11 +112,11 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
         return;
       }
     } catch (err) {
-      console.warn("[inspection] file selection failed:", err instanceof Error ? err.message : err);
+      console.warn("[inspection] file selection failed:", safeMessage(err));
     }
 
     if (files.length === 0) {
-      files = (await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES) ?? []).slice(0, MAX_ANALYSIS_FILES);
+      files = (await vcs.getRepoFiles?.(MAX_ANALYSIS_FILES) ?? []).filter(f => allowedPath(f.path)).slice(0, MAX_ANALYSIS_FILES);
     }
 
     if (await isCanceled()) return;
@@ -125,8 +128,9 @@ export async function runInspectionPipeline(opts: RunAnalysisOptions): Promise<v
     await analyzeAndStore({ ctx, inspections, inspectionId, userId, instruction, files, steps });
     await log.info("inspection pipeline complete", { id: inspectionId, files: files.length });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = safeMessage(err);
     if (await isCanceled()) return;
+    if (opts.attempt && retryJob(err, opts.attempt)) throw err;
     steps.push({ step: "failed", message: `解析に失敗しました: ${message}`, at: Date.now() });
     await inspections.updateProgress(inspectionId, userId, "failed", steps);
     await log.error("inspection pipeline failed", { id: inspectionId, reason: message });

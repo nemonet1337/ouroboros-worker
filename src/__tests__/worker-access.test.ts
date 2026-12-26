@@ -305,7 +305,33 @@ it("keeps Queue and Scheduled independent of invalid Access settings", async () 
   }, env);
   await worker.scheduled({ scheduledTime: START.getTime(), cron: "0 * * * *", noRetry: vi.fn() }, env, CTX);
   expect(buildContextFromBindings).toHaveBeenCalledTimes(2);
-  expect(handleGuiEvents).toHaveBeenCalledExactlyOnceWith([body], expect.any(Object));
+  expect(handleGuiEvents).toHaveBeenCalledExactlyOnceWith([body], expect.any(Object), 1);
   expect(runScheduledTick).toHaveBeenCalledExactlyOnceWith(expect.any(Object), expect.any(Object), START);
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("correlates Worker initialization errors without disclosing exceptions", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.mocked(buildContextFromBindings).mockRejectedValueOnce(new Error("Bearer private-test-credential"));
+  const res = await send("/api/v1/health", BASE_ENV);
+  expect(res.status).toBe(500);
+  const body = await res.json() as { error: { requestId: string; code: string } };
+  expect(body.error.code).toBe("worker_error");
+  expect(body.error.requestId).toBeTruthy();
+  expect(JSON.stringify(log.mock.calls)).toContain(body.error.requestId);
+  expect(JSON.stringify([body, log.mock.calls])).not.toContain("private-test-credential");
+});
+
+it.each([[429, 30], [503, 1], [403, 0]])("uses per-message queue policy for status %s", async (status, seconds) => {
+  const body: GuiEvent = { id: "event", type: "inspection.requested", payload: {}, enqueuedAt: START.getTime() };
+  vi.mocked(handleGuiEvents).mockRejectedValueOnce({ status });
+  const ack = vi.fn(), retry = vi.fn();
+  await worker.queue({
+    queue: "test-events", ackAll: vi.fn(), retryAll: vi.fn(),
+    metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+    messages: [{ id: "message", body, timestamp: START, attempts: 1, ack, retry }],
+  }, BASE_ENV);
+  expect(ack).toHaveBeenCalledTimes(seconds ? 0 : 1);
+  if (seconds) expect(retry).toHaveBeenCalledExactlyOnceWith({ delaySeconds: seconds });
+  else expect(retry).not.toHaveBeenCalled();
 });

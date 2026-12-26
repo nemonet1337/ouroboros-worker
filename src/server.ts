@@ -1,3 +1,4 @@
+import { safeMessage, publicError } from "./core/errors";
 import { createServer, type IncomingMessage } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -55,10 +56,8 @@ async function main(): Promise<void> {
         const app = await buildApp(config, await ctx.withRepository?.() ?? ctx, css);
         response = await app.fetch(toRequest(req));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error("[server] unhandled error:", message);
         if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { code: "server_error", message } }));
+        res.end(JSON.stringify(publicError(err, "server_error")));
         return;
       }
       const body = Buffer.from(await response.arrayBuffer());
@@ -72,11 +71,13 @@ async function main(): Promise<void> {
   });
 
   // 1 時間ごとの cron（stale sweep + 定期 healing）
-  const cron = setInterval(() => {
+  const tick = () => {
     runScheduledTick(config, ctx).catch((err: unknown) => {
-      console.error("[cron] tick failed:", err instanceof Error ? err.message : err);
+      console.error("[cron] tick failed:", safeMessage(err));
     });
-  }, 60 * 60 * 1000);
+  };
+  tick();
+  const cron = setInterval(tick, 60 * 60 * 1000);
   cron.unref?.();
 
   const shutdown = async (signal: string): Promise<void> => {
@@ -92,6 +93,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : err);
+  console.error(safeMessage(err));
   process.exit(1);
 });

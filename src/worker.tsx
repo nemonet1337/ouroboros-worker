@@ -1,3 +1,4 @@
+import { classify, retryDelay, publicError } from "./core/errors";
 import type { MessageBatch, ExecutionContext, ScheduledController } from "@cloudflare/workers-types";
 import { buildApp } from "./app";
 import { requireCloudflareAccess } from "./auth/cloudflare-access";
@@ -39,17 +40,21 @@ export default {
       const app = await getApp(env);
       return await app.fetch(request, env, ctx);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("[worker] unhandled fetch error:", msg);
-      return Response.json({ error: { code: "worker_error", message: msg } }, { status: 500 });
+      return Response.json(publicError(err, "worker_error"), { status: 500 });
     }
   },
   async queue(batch: MessageBatch<GuiEvent>, env: CloudflareBindings): Promise<void> {
     const wctx = await buildContextFromBindings(env);
-    await handleGuiEvents(
-      batch.messages.map((message) => message.body),
-      wctx
-    );
+    for (const message of batch.messages) {
+      try {
+        await handleGuiEvents([message.body], wctx, message.attempts);
+        message.ack();
+      } catch (error) {
+        const delay = retryDelay(classify(error), message.attempts - 1);
+        if (delay === undefined) message.ack();
+        else message.retry({ delaySeconds: Math.ceil(delay / 1000) });
+      }
+    }
   },
   async scheduled(
     event: ScheduledController,
@@ -58,6 +63,6 @@ export default {
   ): Promise<void> {
     const wctx = await buildContextFromBindings(env);
     // Node の cron.ts と同一の tick を共有する（stale sweep + 定期 healing）。
-    await runScheduledTick(configFromBindings(env), wctx, event.scheduledTime ? new Date(event.scheduledTime) : new Date());
+    await runScheduledTick(configFromBindings(env), wctx, new Date(event.scheduledTime));
   },
 };

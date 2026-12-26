@@ -1,7 +1,4 @@
-﻿/** @jsx jsx */
-/** @jsxFrag Fragment */
-import { jsx } from "hono/jsx";
-import type { Context, Next } from "hono";
+﻿import type { Context, Next } from "hono";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { mountApi } from "./http/api";
@@ -41,6 +38,23 @@ type EnvWithIdentity = { Variables: { identity?: { user: AuthedUser; scopes?: st
 
 const SESSION_COOKIE = "ouro_session";
 
+export async function dispatchScheduled(ctx: WorkerContext, runId: string) {
+  const db = ctx.ports.db;
+  const now = Date.now();
+  const claimed = await db.exec(
+    `UPDATE healing_runs SET workflow_id='sending',updated_at=? WHERE id=? AND status='queued'
+     AND (workflow_id='pending' OR (workflow_id='sending' AND updated_at<=?))`, [now, runId, now - 120000]);
+  if (claimed !== 1) return;
+  const run = await new HealingRunRepository(db).find(runId);
+  if (!run) return;
+  const repoUrl = parseHealingSummary(run.summary).repoUrl;
+  await ctx.ports.emit({
+    id: runId, type: "healing.requested", enqueuedAt: now,
+    payload: { runId, repoUrl, trigger: "cron", phase: "analyze", autoFix: true, dryRun: false },
+  });
+  await db.exec("UPDATE healing_runs SET workflow_id=NULL WHERE id=? AND workflow_id='sending'", [runId]);
+}
+
 export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
   const runs = new HealingRunRepository(ctx.ports.db);
   return async (opts: TriggerHealingOpts) => {
@@ -60,9 +74,12 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
         return { runId, error: "対象リポジトリが変わったか不明です。解析をやり直してください。" };
       }
       if (run.status !== "analyzed") return { runId, error: `cannot fix status: ${run.status}` };
-      await runs.update(runId, { status: "queued" });
+      const eventId = crypto.randomUUID();
+      const claimed = await ctx.ports.db.exec(
+        "UPDATE healing_runs SET status='queued',workflow_id=?,updated_at=? WHERE id=? AND status='analyzed'", [eventId, now, runId]);
+      if (claimed === 0) return { runId, error: "already claimed" };
       const event: GuiEvent = {
-        id: crypto.randomUUID(),
+        id: eventId,
         type: "healing.requested",
         userId: opts.userId,
         payload: { runId, repoUrl, dryRun, trigger: opts.trigger, phase: "fix", autoFix: false },
@@ -72,13 +89,14 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
       return { runId };
     }
 
-    const runId = crypto.randomUUID();
+    const scheduled = opts.trigger === "cron" && !!opts.runId;
+    const runId = scheduled ? opts.runId! : crypto.randomUUID();
     await runs.create({
       id: runId,
       user_id: opts.userId ?? null,
       status: "queued",
       trigger: opts.trigger,
-      workflow_id: null,
+      workflow_id: scheduled ? "pending" : null,
       summary: repoUrl ? JSON.stringify({ repoUrl }) : null,
       tag: null,
       inspection_id: null,
@@ -94,7 +112,11 @@ export function makeTriggerHealing(config: AppConfig, ctx: WorkerContext) {
       fix_cache_write_prompt_tokens: 0,
       created_at: now,
       updated_at: now,
-    });
+    }, scheduled);
+    if (scheduled) {
+      await dispatchScheduled(ctx, runId);
+      return { runId };
+    }
     const event: GuiEvent = {
       id: crypto.randomUUID(),
       type: "healing.requested",
@@ -207,11 +229,11 @@ export async function buildApp(
     const runId = c.req.param("runId")!;
     const runRepo = new HealingRunRepository(ctx.ports.db);
     const inspectionRepo = new InspectionRepository(ctx.ports.db);
-    const run = await runRepo.find(runId);
+    const run = await runRepo.find(runId, identity!.user);
     if (!run) return c.notFound();
     let result = null;
     if (run.inspection_id) {
-      const row = await inspectionRepo.findById(run.inspection_id);
+      const row = await inspectionRepo.find(run.inspection_id, run.user_id ?? "cron");
       if (row?.result) {
         result = parseJson(row.result, null);
       }

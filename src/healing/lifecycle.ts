@@ -1,9 +1,9 @@
 import { HealingRunRepository } from "../db/repositories";
-import type { AllFindings } from "../types";
-import { buildContext, type WorkerContext } from "../context";
-import { inspectHealingRun, scanHealingRun } from "../healing/analyze";
-import { fixHealingRun } from "../healing/fix";
-import { mergeHealingSummary } from "../healing/summary";
+import type { WorkerContext } from "../context";
+import { classify, HealingError, retryJob, safeMessage } from "../core/errors";
+import { inspectHealingRun, scanHealingRun } from "./analyze";
+import { fixHealingRun } from "./fix";
+import { mergeHealingSummary } from "./summary";
 
 export interface HealingParams {
   runId: string;
@@ -12,102 +12,64 @@ export interface HealingParams {
   phase: "analyze" | "fix";
   autoFix?: boolean;
   instruction?: string;
-}
-
-/**
- * AI ゲートウェイの 2021（クレジット不足）や 401/403 は再試行しても直らない。
- */
-const PERMANENT_ERROR = /\b2021\b|insufficient\b.*\bcredits?\b|\b401\b|\b403\b/i;
-
-function isPermanentError(err: unknown): boolean {
-  return PERMANENT_ERROR.test(err instanceof Error ? err.message : String(err));
-}
-
-function isCanceled(err: unknown): boolean {
-  return /canceled|cancelled/i.test(err instanceof Error ? err.message : String(err));
+  eventId?: string;
+  attempt?: number;
 }
 
 export interface HealingLifecycleOptions {
   params: HealingParams;
   ctx: WorkerContext;
-  /** cancel 用。各ステップ前に abort されたかを見る。 */
   signal?: AbortSignal;
 }
 
-/**
- * プロセス内直列オーケストレーション（Workflow 非依存）。
- * scan / analyze / fix を順に実行し、各ステップの前に cancel を確認する。
- */
 export class HealingLifecycle {
-  #runs: HealingRunRepository;
-
-  constructor(private readonly opts: HealingLifecycleOptions) {
-    this.#runs = new HealingRunRepository(opts.ctx.ports.db);
-  }
+  constructor(private readonly opts: HealingLifecycleOptions) {}
 
   async run(): Promise<void> {
-    const { runId } = this.opts.params;
-    const ctx = this.opts.ctx;
+    const { ctx, params, signal } = this.opts;
+    const { runId, dryRun, phase, autoFix, instruction, attempt = 1 } = params;
+    const runs = new HealingRunRepository(ctx.ports.db);
+    const job = params.eventId ?? crypto.randomUUID();
+    const claimed = await ctx.ports.db.exec(
+      `UPDATE healing_runs SET workflow_id=?,status='running',updated_at=? WHERE id=? AND
+       ((status='queued' AND (workflow_id IS NULL OR workflow_id IN ('pending','sending',?))) OR
+        (workflow_id=? AND status IN ('running','scanning','analyzing') AND ? > 1))`,
+      [job, Date.now(), runId, job, job, attempt]);
+    if (claimed === 0) return;
+    const check = async () => {
+      if (signal?.aborted) throw new HealingError(classify(null, signal));
+      const run = await runs.find(runId);
+      if (!run || run.status === "canceled" || run.status === "failed" || run.workflow_id !== job) throw new HealingError("canceled");
+    };
     try {
-      await this.#runs.update(runId, { workflow_id: `job_${crypto.randomUUID()}` });
-      await this.#execute(ctx);
-    } catch (err) {
-      if (isCanceled(err) || isPermanentError(err)) {
-        const message = err instanceof Error ? err.message : String(err);
-        const current = await this.#runs.find(runId);
-        if (current?.status !== "canceled") {
-          await this.#runs.update(runId, {
-            status: "failed",
-            summary: mergeHealingSummary(current?.summary, { error: message }),
-          });
-        }
-        console.error(`[lifecycle] permanent failure runId=${runId}`, message);
-        return;
+      await check();
+      ctx.usage.reset();
+      if (phase !== "fix") {
+        const findings = await scanHealingRun(ctx, runId);
+        await check();
+        await inspectHealingRun(ctx, runId, findings, instruction);
       }
-      const message = err instanceof Error ? err.message : String(err);
-      const current = await this.#runs.find(runId);
-      if (current?.status !== "canceled") {
-        await this.#runs.update(runId, {
-          status: "failed",
-          summary: mergeHealingSummary(current?.summary, { error: message }),
-        });
+      if (phase === "fix" || autoFix) {
+        await check();
+        await fixHealingRun(ctx, runId, dryRun, check, attempt);
       }
-      console.error(`[lifecycle] failed runId=${runId}`, message);
+    } catch (error) {
+      const kind = classify(error, signal);
+      const current = await runs.find(runId);
+      if (!current || current.status === "canceled" || current.workflow_id !== job) return;
+      // Never replay a possibly published fix merely because an API request timed out.
+      const retry = params.eventId && current.status !== "fixing" && retryJob(new HealingError(kind), attempt);
+      await runs.update(runId, {
+        status: retry ? "queued" : kind === "canceled" ? "canceled" : "failed",
+        summary: mergeHealingSummary(current.summary, { error: safeMessage(new HealingError(kind)), retries: attempt - 1 }),
+      });
+      const log = retry || kind === "canceled" ? console.warn : console.error;
+      log("[healing]", { runId, kind, attempt });
+      if (retry) throw new HealingError(kind);
     }
-  }
-
-  async #execute(ctx: WorkerContext): Promise<void> {
-    const { runId, dryRun, phase, autoFix, instruction } = this.opts.params;
-    let findings: AllFindings | null = null;
-
-    if (phase !== "fix") {
-      this.#throwIfCanceled();
-      try {
-        findings = await scanHealingRun(ctx, runId);
-      } catch (err) {
-        if (isPermanentError(err)) throw err;
-        throw err;
-      }
-      if (!findings) return;
-
-      this.#throwIfCanceled();
-      await inspectHealingRun(ctx, runId, findings, instruction);
-    }
-
-    if (phase === "fix" || autoFix) {
-      this.#throwIfCanceled();
-      await fixHealingRun(ctx, runId, dryRun);
-    }
-  }
-
-  async #throwIfCanceled(): Promise<void> {
-    if (this.opts.signal?.aborted) throw new Error("canceled");
-    const run = await this.#runs.find(this.opts.params.runId);
-    if (run?.status === "canceled") throw new Error("canceled");
   }
 }
 
-/** GUI / cron の入口。context を組み立てて lifecycle を回す。 */
 export async function runHealingLifecycle(params: HealingParams, ctx: WorkerContext): Promise<void> {
   await new HealingLifecycle({ params, ctx }).run();
 }

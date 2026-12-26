@@ -17,7 +17,7 @@ import { RqliteAdapter } from "./db/rqlite";
 import { LlmGateway } from "./ai/gateway";
 import { handleGuiEvents } from "./core/gui-events";
 import type { GuiEvent } from "./core/events";
-import { EventDispatcher } from "./core/dispatch";
+import { DeliveryQueue } from "./core/delivery";
 import { UsageAccumulator } from "./core/usage";
 import { SettingsRepository } from "./db/repositories";
 import { getSelectedRepo, type SelectedRepo } from "./config/settings.keys";
@@ -63,7 +63,7 @@ export interface WorkerContext {
   currentRepo: SelectedRepo;
   repositoryOAuth?: RepositoryOAuth;
   repositoryClient?: RepositoryClient;
-  withRepository?: () => Promise<WorkerContext>;
+  withRepository?: (job?: boolean) => Promise<WorkerContext>;
   /** �v���Z�X��~���ɕ��� */
   close(): Promise<void>;
 }
@@ -135,13 +135,13 @@ export function assemble(opts: {
     });
   };
 
-  function scope(repo: SelectedRepo, repository: RepositoryVcs) {
+  function scope(repo: SelectedRepo, repository: RepositoryVcs, gateway = ai) {
     const healingConfig: HealingConfig = {
       ...defaultHealingConfig,
       vcs: { ...defaultHealingConfig.vcs, ...repo, baseBranch: repo.defaultBranch || defaultHealingConfig.vcs.baseBranch },
     };
     const ports: Ports = {
-      ai, vcs: repository, db, emit, runner: new RepoRunner(repository, ai, db, repo), rateLimiter,
+      ai: gateway, vcs: repository, db, emit, runner: new RepoRunner(repository, gateway, db, repo), rateLimiter,
     };
     return { ports, config: healingConfig, currentRepo: repo };
   }
@@ -158,9 +158,11 @@ export function assemble(opts: {
     startedAt: config.startedAt,
     repositoryOAuth,
     repositoryClient,
-    withRepository: async () => {
+    withRepository: async (job = false) => {
       const selected = await getSelectedRepo(new SettingsRepository(db)) ?? currentRepo;
-      return { ...context, ...scope(selected, repositoryClient(selected)) };
+      const meter = job ? new UsageAccumulator() : usage;
+      const gateway = job ? createLlmGateway(config, meter) : ai;
+      return { ...context, usage: meter, ...scope(selected, repositoryClient(selected), gateway) };
     },
     close: async () => {
       // Node �� EventDispatcher �� drain ���Ē�~�BCloudflare �� Queue ���z������B
@@ -195,9 +197,8 @@ export async function buildContext(config: AppConfig): Promise<WorkerContext> {
   // �L���[�͓��� context ���g���񂷁iassemble �̃X�R�[�v�O�Ɏ����o���Ȃ��̂�
   // �ォ�� assign ����z���_����ĎQ�Ƃ���j
   const ctxHolder: { ctx?: WorkerContext } = {};
-  const dispatcher = new EventDispatcher({
-    onEvent: (event: GuiEvent) => handleGuiEvents([event], ctxHolder.ctx!),
-  });
+  const dispatcher = new DeliveryQueue(db, (event, attempt) =>
+    handleGuiEvents([event], ctxHolder.ctx!, attempt));
   const emit = (event: GuiEvent): Promise<void> => dispatcher.send(event);
   const rateLimiter = new MemoryRateLimiter();
 
@@ -214,11 +215,11 @@ export async function buildContext(config: AppConfig): Promise<WorkerContext> {
     deployTarget: "node",
     currentRepo,
     closeEvents: async () => {
-      await dispatcher.drain(5_000).catch(() => undefined);
-      dispatcher.stop();
+      await dispatcher.stop();
     },
   });
   ctxHolder.ctx = wctx;
+  dispatcher.start();
   return wctx;
 }
 

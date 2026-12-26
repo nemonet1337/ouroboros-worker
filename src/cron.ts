@@ -5,7 +5,7 @@ import {
   InspectionRepository,
 } from "./db/repositories";
 import type { WorkerContext } from "./context";
-import { makeTriggerHealing } from "./app";
+import { makeTriggerHealing, dispatchScheduled } from "./app";
 import type { AppConfig } from "./env";
 
 /**
@@ -19,12 +19,14 @@ export async function shouldRunScheduledHealing(wctx: WorkerContext, now: Date):
   try {
     const parsed = JSON.parse(raw) as { schedule?: { time?: string; daysOfWeek?: number[] } };
     time = typeof parsed.schedule?.time === "string" ? parsed.schedule.time : "";
-    daysOfWeek = Array.isArray(parsed.schedule?.daysOfWeek) ? parsed.schedule!.daysOfWeek : undefined;
+    daysOfWeek = parsed.schedule?.daysOfWeek;
+    if (daysOfWeek !== undefined && (!Array.isArray(daysOfWeek) ||
+        !daysOfWeek.every(day => Number.isInteger(day) && day >= 0 && day <= 6))) return false;
   } catch {
     return false;
   }
   const match = /^(\d{2}):(\d{2})$/.exec(time);
-  if (!match) return false;
+  if (!match || Number(match[2]) > 59) return false;
   const hour = Number(match[1]);
   if (!Number.isFinite(hour) || hour < 0 || hour > 23) return false;
   if (now.getUTCHours() !== hour) return false;
@@ -44,6 +46,15 @@ export async function runScheduledTick(
 ): Promise<void> {
   await ctx.auth.cleanupExpiredSessions();
 
+  const db = ctx.ports.db;
+  if (ctx.deployTarget === "node") {
+    await db.exec("DELETE FROM event_delivery WHERE state <> 'pending' AND available_at < ?", [Date.now() - 7 * 86400000]);
+  }
+  // Recover a crash between recording the slot and dispatch, including on the next hourly tick.
+  const pending = await db.query<{ id: string }>(
+    "SELECT id FROM healing_runs WHERE trigger='cron' AND status='queued' AND workflow_id IN ('pending','sending') ORDER BY created_at LIMIT 20");
+  for (const row of pending) await dispatchScheduled(ctx, row.id);
+
   // スタック検出: 長時間進行中のままのジョブを failed にする
   const inspections = new InspectionRepository(ctx.ports.db);
   const runs = new HealingRunRepository(ctx.ports.db);
@@ -57,6 +68,6 @@ export async function runScheduledTick(
 
   if (await shouldRunScheduledHealing(ctx, now)) {
     const trigger = makeTriggerHealing(config, await ctx.withRepository?.() ?? ctx);
-    await trigger({ trigger: "cron", dryRun: false, autoFix: true, phase: "analyze" });
+    await trigger({ trigger: "cron", runId: `schedule-${Math.floor(now.getTime() / 3600000)}`, dryRun: false, autoFix: true, phase: "analyze" });
   }
 }
