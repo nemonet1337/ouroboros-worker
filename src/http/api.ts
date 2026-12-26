@@ -1,3 +1,4 @@
+import { publicError } from "../core/errors";
 import { Hono, type Context, type Next } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { DeployTarget, Ports } from "../context";
@@ -51,6 +52,16 @@ const SESSION_COOKIE = "ouro_session";
 const API_VERSION = "v1";
 const SETTINGS_KEY = "app_settings";
 const DEFAULT_SETTINGS = DEFAULT_APP_SETTINGS;
+
+function healingOptions(text: string): { dryRun?: boolean; autoFix?: boolean } | undefined {
+  try {
+    const body: unknown = JSON.parse(text || "{}");
+    if (!body || typeof body !== "object" || Array.isArray(body)) return;
+    if ("dryRun" in body && typeof body.dryRun !== "boolean") return;
+    if ("autoFix" in body && typeof body.autoFix !== "boolean") return;
+    return body;
+  } catch { return; }
+}
 
 export interface TriggerHealingOpts {
   trigger: string;
@@ -122,8 +133,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     if (err instanceof AuthError) {
       return c.json({ error: { code: "auth_error", message: err.message } }, err.status as 400);
     }
-    log.error("unhandled api error", { reason: err.message });
-    return c.json({ error: { code: "internal_error", message: err.message || "internal server error" } }, 500);
+    return c.json(publicError(err), 500);
   });
   app.notFound((c) => c.json({ error: { code: "not_found", message: "resource not found" } }, 404));
 
@@ -248,7 +258,8 @@ export function createApi(deps: ApiDeps): Hono<Env> {
 
   app.post("/auth/login", validateBody(credentialsSchema), async (c) => {
     const { email, password } = c.get("body") as { email: string; password: string };
-    const next = c.req.query("next") || "/";
+    const target = c.req.query("next") ?? "";
+    const next = /^\/(?![\/\\])/.test(target) && !/[\x00-\x1f]/.test(target) ? target : "/";
 
     try {
       const { user, sessionId } = await auth.login(email, password);
@@ -308,8 +319,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     try {
       models = (await ports.ai.listModels?.()) ?? [];
     } catch (err) {
-      await log.error("model discovery failed", { reason: (err as Error).message });
-      return c.json({ error: { code: "model_discovery_failed", message: (err as Error).message } }, 502);
+      return c.json(publicError(err, "model_discovery_failed"), 502);
     }
     return c.json({ deployTarget: deps.deployTarget ?? "node", provider, models });
   });
@@ -451,7 +461,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     const req = c.get("body") as InspectionRequest;
     const outcome = await runUserInspection({ ports, inspections, auth, log, userId, req });
     if (!outcome.ok) {
-      return c.json({ error: { code: outcome.code, message: outcome.message } }, outcome.status);
+      return c.json({ error: { code: outcome.code, message: outcome.message, requestId: outcome.requestId } }, outcome.status);
     }
     return c.json(outcome.result);
   });
@@ -483,7 +493,8 @@ export function createApi(deps: ApiDeps): Hono<Env> {
 
   // ── Self-healing ─────────────────────────────────────────────────────────
   app.post("/healing", requireAuth(), heavyLimit, async (c) => {
-    const body = await c.req.json<{ dryRun?: boolean; autoFix?: boolean }>().catch(() => ({ dryRun: false, autoFix: false }));
+    const body = healingOptions(await c.req.text());
+    if (!body) return c.json({ error: { code: "invalid_body", message: "Invalid healing options" } }, 400);
     const out = await deps.triggerHealing({
       trigger: "api",
       userId: c.get("identity")!.user.id,
@@ -498,7 +509,9 @@ export function createApi(deps: ApiDeps): Hono<Env> {
   });
 
   app.post("/healing/:runId/fix", requireAuth(), heavyLimit, async (c) => {
-    const body = await c.req.json<{ dryRun?: boolean }>().catch(() => ({ dryRun: false }));
+    if (!await runs.find(c.req.param("runId")!, c.get("identity")!.user)) return c.notFound();
+    const body = healingOptions(await c.req.text());
+    if (!body) return c.json({ error: { code: "invalid_body", message: "Invalid healing options" } }, 400);
     const out = await deps.triggerHealing({
       trigger: "api",
       userId: c.get("identity")!.user.id,
@@ -517,6 +530,7 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     if (!deps.cancelHealing) {
       return c.json({ error: { code: "not_supported", message: "cancel not available" } }, 503);
     }
+    if (!await runs.find(runId, c.get("identity")!.user)) return c.notFound();
     const result = await deps.cancelHealing(runId);
     if (!result.ok) {
       return c.json({ error: { code: "cancel_failed", message: result.error ?? "cancel failed" } }, 400);
@@ -524,11 +538,11 @@ export function createApi(deps: ApiDeps): Hono<Env> {
     return c.json({ ok: true, status: "canceled" });
   });
 
-  app.get("/healing", requireAuth(), async (c) => c.json({ runs: await runs.recent(50) }));
+  app.get("/healing", requireAuth(), async (c) => c.json({ runs: await runs.recent(50, 0, undefined, c.get("identity")!.user) }));
 
   // ── Metrics ─────────────────────────────────────────────────────────────
   app.get("/metrics", requireAuth(), async (c) => {
-    return c.json(await buildMetricsData(inspections, runs, c.get("identity")!.user.id));
+    return c.json(await buildMetricsData(inspections, runs, c.get("identity")!.user.id, c.get("identity")!.user.role));
   });
 
   // ── Code Mode ──────────────────────────────────────────────────────────────
@@ -682,7 +696,6 @@ export function mountApi(root: Hono, deps: ApiDeps): void {
     if (err instanceof AuthError) {
       return c.json({ error: { code: "auth_error", message: err.message } }, err.status as 400);
     }
-    deps.logger.child("api").error("unhandled api error", { reason: err.message });
-    return c.json({ error: { code: "internal_error", message: err.message || "internal server error" } }, 500);
+    return c.json(publicError(err), 500);
   });
 }

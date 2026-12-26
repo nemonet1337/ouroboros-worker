@@ -85,6 +85,14 @@ export const inspectSchema: Validator<Record<string, unknown>> = (body) => {
 
 export const settingsSchema: Validator<Record<string, unknown>> = (body) => {
   if (!isObj(body)) return { ok: false, errors: ["body must be an object"] };
+  if (body.schedule !== undefined) {
+    const s = body.schedule;
+    if (!isObj(s) || typeof s.time !== "string" || (s.time !== "" && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s.time)) ||
+        (s.daysOfWeek !== undefined && (!Array.isArray(s.daysOfWeek) ||
+          !s.daysOfWeek.every(d => Number.isInteger(d) && d >= 0 && d <= 6)))) {
+      return { ok: false, errors: ["invalid UTC schedule"] };
+    }
+  }
   if (body.registrationEnabled !== undefined && typeof body.registrationEnabled !== "boolean")
     return { ok: false, errors: ["registrationEnabled must be a boolean"] };
   return { ok: true, value: body };

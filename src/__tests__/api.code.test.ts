@@ -74,3 +74,23 @@ describe("API Code Mode", () => {
     expect(JSON.stringify(body)).not.toContain("sk-");
   });
 });
+
+it("does not disclose DB errors from authenticated API routes", async () => {
+  const deps = buildDeps();
+  vi.mocked(deps.ports.db.query).mockRejectedValue(new Error("sensitive-connection-string"));
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const res = await createApi(deps).request("/code/sessions", { headers: { cookie: "ouro_session=test" } });
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body).toMatchObject({ error: { code: "internal_error", requestId: expect.any(String) } });
+    expect(JSON.stringify([body, log.mock.calls])).not.toContain("sensitive-connection-string");
+  } finally { log.mockRestore(); }
+});
+
+it.each(['{"dryRun":', '{"dryRun":0}', '{"autoFix":"false"}'])("rejects ambiguous repair options %s", async body => {
+  const deps = buildDeps();
+  const res = await createApi(deps).request("/healing", { method: "POST", headers: { cookie: "ouro_session=test" }, body });
+  expect(res.status).toBe(400);
+  expect(deps.triggerHealing).not.toHaveBeenCalled();
+});
