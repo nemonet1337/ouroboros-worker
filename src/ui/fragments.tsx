@@ -1,3 +1,4 @@
+import { publicError } from "../core/errors";
 /**
  * /ui/fragments — htmx 用の HTML フラグメントルート。
  *
@@ -70,6 +71,7 @@ export interface FragmentDeps {
   /** 環境変数 OURO_REGISTRATION_ENABLED による上書き。未設定なら DB 設定に従う。 */
   registrationEnabled?: boolean;
   githubTokenSet?: boolean;
+  githubAppRepo?: string;
   currentRepo?: SelectedRepo;
   repositoryOAuth?: import("../auth/repository-oauth").RepositoryOAuth;
   repositoryClient?: import("../core/vcs").RepositoryClient;
@@ -120,8 +122,8 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   // ミドルウェアの try/catch では捕捉できない。サブアプリのカスタム onError は
   // route() マウント後も各ルートをラップして適用される。
   app.onError((err, c) => {
-    const message = err instanceof Error ? err.message : String(err);
-    return c.html(<Alert type="error" message={`処理に失敗しました: ${message}`} />);
+    const { message, requestId } = publicError(err).error;
+    return c.html(<Alert type="error" message={`${message} (${requestId})`} />);
   });
 
   // セッション Cookie 認証（Bearer トークンは不可）
@@ -169,7 +171,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const userId = c.get("identity").user.id;
     const [activeInspections, activeRuns, activeSessions] = await Promise.all([
       inspections.listActive(userId),
-      runs.listActive(),
+      runs.listActive(10, c.get("identity").user),
       codeSessions.listActive(userId),
     ]);
     const items: NotificationItem[] = [
@@ -203,14 +205,14 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
 
   // ── ダッシュボード ─────────────────────────────────────────────────────────
   app.get("/metrics", async (c) => {
-    const data = await buildMetricsData(inspections, runs, c.get("identity").user.id);
+    const data = await buildMetricsData(inspections, runs, c.get("identity").user.id, c.get("identity").user.role);
     return c.html(<MetricsDashboard data={data} />);
   });
 
   app.get("/prs", async (c) => {
     const perPage = 10;
     const page = Math.max(1, Number.parseInt(c.req.query("page") ?? "1", 10) || 1);
-    const data = await buildMetricsData(inspections, runs, c.get("identity").user.id);
+    const data = await buildMetricsData(inspections, runs, c.get("identity").user.id, c.get("identity").user.role);
     const items = data.prHistory.slice((page - 1) * perPage, page * perPage).map((pr) => ({
       number: pr.number,
       title: pr.title,
@@ -226,9 +228,10 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const choices = await Promise.all((["github", "gitlab"] as const).map(async (provider) => ({
       provider, status: await deps.repositoryOAuth?.status(provider),
     })));
-    const sources: Array<{ provider: "github" | "gitlab"; auth: "oauth" | "token" }> =
+    const sources: Array<{ provider: "github" | "gitlab"; auth: "oauth" | "token" | "app" }> =
       choices.filter(({ status }) => !!status?.account).map(({ provider }) => ({ provider, auth: "oauth" }));
     if (deps.githubTokenSet) sources.push({ provider: "github", auth: "token" });
+    if (deps.githubAppRepo) sources.push({ provider: "github", auth: "app" });
     return sources;
   };
 
@@ -236,6 +239,12 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const sources = canSelect ? await repositoryOptions() : [];
     const repos = (await Promise.all(sources.map(async ({ provider, auth }) => {
       try {
+        if (auth === "app" && deps.githubAppRepo) {
+          const parsed = parseRepoPath(deps.githubAppRepo, "github");
+          if (!parsed) return [];
+          const item = await deps.repositoryClient?.({ ...parsed, provider, auth }).getRepo();
+          return item ? [{ ...item, provider, auth }] : [];
+        }
         const items = await deps.repositoryClient?.({ owner: "", repo: "", provider, auth }).listRepos?.() ?? [];
         return items.map((item) => ({ ...item, provider, auth }));
       } catch {
@@ -269,7 +278,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
       await setSelectedRepo(settingsRepo, selected);
       return c.html(await renderRepos(selected, true));
     } catch (error) {
-      return c.html(await renderRepos(selected, true, (error as Error).message));
+      return c.html(await renderRepos(selected, true, publicError(error).error.message));
     }
   });
 
@@ -508,12 +517,12 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     return ALLOWED_STATUS_FILTERS.has(s) ? s : "";
   };
 
-  const renderHealingRuns = async (page: number, statusFilter = "", oob = false) => {
+  const renderHealingRuns = async (c: Context<Env>, page: number, statusFilter = "", oob = false) => {
     // perPage+1 件取得して次ページ有無を判定する
     const rows = await runs.recent(
       HEALING_RUNS_PER_PAGE + 1,
       (page - 1) * HEALING_RUNS_PER_PAGE,
-      statusFilter || undefined
+      statusFilter || undefined, c.get("identity").user
     );
     return (
       <HealingRunList
@@ -529,13 +538,13 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   app.get("/healing/runs", async (c) => {
     const page = Math.max(1, Number.parseInt(c.req.query("page") ?? "1", 10) || 1);
     const statusFilter = parseStatusFilter(c.req.query("status"));
-    return c.html(await renderHealingRuns(page, statusFilter));
+    return c.html(await renderHealingRuns(c, page, statusFilter));
   });
 
   // 修復実行の詳細（R2 のログは廃止。サマリ JSON とメタ情報のみ表示する）
   app.get("/healing/runs/:id/logs", async (c) => {
     const runId = c.req.param("id");
-    const run = await runs.find(runId);
+    const run = await runs.find(runId, c.get("identity").user);
     if (!run) return c.html(<Alert type="error" message="実行が見つかりません。" />, 404);
     let summary: unknown = null;
     if (run.summary) {
@@ -617,6 +626,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     if (!deps.cancelHealing) {
       return c.html(<Alert type="error" message="キャンセル機能が利用できません。" />);
     }
+    if (!await runs.find(runId, c.get("identity").user)) return c.notFound();
     const result = await deps.cancelHealing(runId);
     if (!result.ok) {
       return c.html(<Alert type="error" message={result.error ?? "キャンセルに失敗しました。"} />);
@@ -624,13 +634,13 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     return c.html(
       <>
         <Alert type="success" message="自己修復をキャンセルしました。" />
-        {await renderHealingRuns(1, "", true)}
+        {await renderHealingRuns(c, 1, "", true)}
       </>
     );
   });
 
   app.get("/healing/:runId/fix-modal", async (c) => {
-    const run = await runs.find(c.req.param("runId")!);
+    const run = await runs.find(c.req.param("runId")!, c.get("identity").user);
     if (!run) return c.html(<Alert type="error" message="実行が見つかりません。" />, 404);
     if (run.status !== "analyzed") {
       return c.html(<Alert type="error" message="解析が完了した実行だけ修復できます。" />, 400);
@@ -641,13 +651,14 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
   app.post("/healing/:runId/fix", async (c) => {
     const userId = c.get("identity").user.id;
     const runId = c.req.param("runId")!;
-    const current = await runs.find(runId);
+    const current = await runs.find(runId, c.get("identity").user);
     if (!current) return c.html(<Alert type="error" message="実行が見つかりません。" />, 404);
     if (current.status !== "analyzed") {
       return c.html(<Alert type="error" message="解析が完了した実行だけ修復できます。" />, 400);
     }
-    const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>);
-    const dryRun = (body as Record<string, unknown>).dryRun === "true";
+    const body = await c.req.parseBody();
+    if (body.dryRun !== undefined && body.dryRun !== "true" && body.dryRun !== "false") return c.text("Invalid dryRun", 400);
+    const dryRun = body.dryRun === "true";
     const out = await deps.triggerHealing({ trigger: "gui", userId, dryRun, phase: "fix", runId });
     if (out.error) {
       return c.html(<Alert type="error" message={out.error} />, 400);
@@ -663,7 +674,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
               : `自動修復を開始しました (実行 ID: ${out.runId.slice(0, 8)})。`
           }
         />
-        {await renderHealingRuns(1, "", true)}
+        {await renderHealingRuns(c, 1, "", true)}
       </>
     );
   });
@@ -691,7 +702,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     return c.html(
       <>
         <Alert type="success" message={`解析を開始しました (実行 ID: ${out.runId.slice(0, 8)})。`} />
-        {await renderHealingRuns(1, "", true)}
+        {await renderHealingRuns(c, 1, "", true)}
       </>
     );
   });
@@ -756,7 +767,7 @@ export function createFragments(deps: FragmentDeps): Hono<Env> {
     const raw = await settingsRepo.get(APP_SETTINGS_KEY);
     const appSettings = parseJson<Record<string, unknown>>(raw, {});
     const schedule = (appSettings.schedule ?? {}) as Record<string, unknown>;
-    schedule.time = /^\d{2}:\d{2}$/.test(time) ? time : "";
+    schedule.time = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time) ? time : "";
     // 空配列（全未選択）は毎日実行を意味するため、保存しない（undefined 扱い）。
     schedule.daysOfWeek = daysOfWeek.length > 0 ? daysOfWeek : undefined;
     appSettings.schedule = schedule;

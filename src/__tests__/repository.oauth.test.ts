@@ -231,7 +231,7 @@ it.each(["github", "gitlab"] as const)("allows only an administrator to select a
   vi.spyOn(auth, "resolveSession").mockImplementation(async (id) =>
     ({ id, email: "owner@example.com", role: id === "admin-session" ? "admin" : "member", model: null }));
   vi.spyOn(oauth, "status").mockImplementation(async (value) =>
-    ({ configured: true, account: value === provider ? "account" : null, disconnected: false }));
+    ({ configured: true, rotationPending: false, account: value === provider ? "account" : null, disconnected: false }));
   const owner = provider === "gitlab" ? "group/subgroup" : "owner";
   const fullName = `${owner}/project`;
   const client: RepositoryVcs = {
@@ -255,4 +255,25 @@ it.each(["github", "gitlab"] as const)("allows only an administrator to select a
   expect(await getSelectedRepo(new SettingsRepository(db))).toEqual({
     provider, owner, repo: "project", auth: "oauth", defaultBranch: "trunk",
   });
+});
+
+it("migrates legacy ciphertext, preserves it on missing keys, and rotates v2 with CAS", async () => {
+  const key = await crypto.subtle.importKey("raw", Buffer.from(CONFIG.encryptionKey, "base64"), "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: Buffer.from("github") },
+    key, Buffer.from(JSON.stringify({ access: "legacy-access" })));
+  const legacy = Buffer.from(iv).toString("base64url") + "." + Buffer.from(encrypted).toString("base64url");
+  await db.exec("INSERT INTO repository_oauth(provider,version,credentials) VALUES('github','0',?)", [legacy]);
+  const config = { ...CONFIG, encryptionKey: Buffer.alloc(32, 9).toString("base64"), keyId: "second" };
+  const next = new RepositoryOAuth(db, config);
+  await expect(next.accessToken("github")).rejects.toThrow();
+  expect(await db.query("SELECT credentials FROM repository_oauth")).toEqual([{ credentials: legacy }]);
+  expect((await next.status("github")).rotationPending).toBe(true);
+  const rotating = new RepositoryOAuth(db, { ...config, previousKeys: JSON.stringify({ old: CONFIG.encryptionKey }) });
+  expect(await Promise.all([rotating.accessToken("github"), rotating.accessToken("github")])).toEqual(["legacy-access", "legacy-access"]);
+  expect((await next.status("github")).rotationPending).toBe(false);
+  expect(await next.accessToken("github")).toBe("legacy-access");
+  const third = new RepositoryOAuth(db, { ...CONFIG, keyId: "third", previousKeys: JSON.stringify({ second: config.encryptionKey }) });
+  expect(await third.accessToken("github")).toBe("legacy-access");
+  await expect(next.accessToken("github")).rejects.toThrow();
 });

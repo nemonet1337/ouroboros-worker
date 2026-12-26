@@ -25,7 +25,7 @@ export interface SelectedRepo {
   owner: string;
   repo: string;
   provider?: GitProvider;
-  auth?: "oauth" | "token";
+  auth?: "oauth" | "token" | "app";
   defaultBranch?: string;
 }
 
@@ -42,7 +42,7 @@ export function parseSelectedRepo(raw: string | undefined | null): SelectedRepo 
       const value = JSON.parse(raw) as SelectedRepo;
       const { provider, auth, defaultBranch } = value;
       if (provider !== "gitlab" && provider !== "github") return null;
-      if (auth !== "oauth" && (auth !== "token" || provider !== "github")) return null;
+      if (auth !== "oauth" && ((auth !== "token" && auth !== "app") || provider !== "github")) return null;
       const repo = parseRepoPath(`${value.owner}/${value.repo}`, provider);
       return repo ? { ...repo, provider, auth, defaultBranch } : null;
     } catch {

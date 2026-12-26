@@ -5,6 +5,7 @@ import type { GuiEvent } from "./core/events";
 
 export interface AppConfig {
   githubToken: string;
+  githubApp?: import("./auth/github-app").GitHubAppConfig;
   apiKey?: string;
   apiEndpoint?: ProviderName;
   apiBaseUrl?: string;
@@ -12,6 +13,8 @@ export interface AppConfig {
   oauth?: {
     origin?: string;
     encryptionKey?: string;
+    keyId?: string;
+    previousKeys?: string;
     githubClientId?: string;
     githubClientSecret?: string;
     gitlabClientId?: string;
@@ -49,12 +52,18 @@ export interface CloudflareBindings {
   ACCESS_AUD?: string;
   ACCESS_ALLOWED_EMAIL?: string;
   GITHUB_TOKEN?: string;
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_INSTALLATION_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_APP_REPOSITORY?: string;
   API_KEY?: string;
   API_ENDPOINT?: string;
   API_BASE_URL?: string;
   DECISION_MODEL_API_KEY?: string;
   OAUTH_PUBLIC_ORIGIN?: string;
   OAUTH_ENCRYPTION_KEY?: string;
+  OAUTH_KEY_ID?: string;
+  OAUTH_PREVIOUS_KEYS?: string;
   GITHUB_OAUTH_CLIENT_ID?: string;
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   GITLAB_OAUTH_CLIENT_ID?: string;
@@ -94,8 +103,8 @@ export function loadConfig(): AppConfig {
   }
 
   const auth = credentials(process.env, true);
-  if (!auth.githubToken && !auth.oauth?.githubClientId && !auth.oauth?.gitlabClientId) {
-    throw new Error("GITHUB_TOKEN is required unless GitHub or GitLab OAuth is configured");
+  if (!auth.githubApp && !auth.githubToken && !auth.oauth?.githubClientId && !auth.oauth?.gitlabClientId) {
+    throw new Error("GITHUB_TOKEN is required unless GitHub App or GitHub or GitLab OAuth is configured");
   }
   if (![auth.apiKey, auth.openaiKey, auth.anthropicKey, auth.xaiKey, auth.openrouterKey].some(Boolean)) {
     throw new Error("API_KEY is required (legacy OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OPENROUTER_API_KEY are also accepted)");
@@ -152,7 +161,16 @@ function credentials(env: Partial<Record<keyof CloudflareBindings, unknown>>, no
       throw new Error("API_BASE_URL must be a valid HTTPS URL or a Node.js loopback HTTP URL");
     }
   }
+  const id = value("GITHUB_APP_ID");
+  const installation = value("GITHUB_APP_INSTALLATION_ID");
+  const privateKey = value("GITHUB_APP_PRIVATE_KEY");
+  const repository = value("GITHUB_APP_REPOSITORY");
+  const githubApp = id && installation && privateKey && repository &&
+    /^\d+$/.test(id) && /^\d+$/.test(installation) && /^[\w.-]+\/[\w.-]+$/.test(repository)
+    ? { id, installation, privateKey, repository } : undefined;
+  if (!githubApp && (id || installation || privateKey || repository)) throw new Error("Invalid GitHub App configuration");
   return {
+    githubApp,
     githubToken: value("GITHUB_TOKEN") ?? "",
     apiKey,
     apiEndpoint,
@@ -166,6 +184,8 @@ function credentials(env: Partial<Record<keyof CloudflareBindings, unknown>>, no
     oauth: {
       origin: value("OAUTH_PUBLIC_ORIGIN"),
       encryptionKey: value("OAUTH_ENCRYPTION_KEY"),
+      keyId: value("OAUTH_KEY_ID"),
+      previousKeys: value("OAUTH_PREVIOUS_KEYS"),
       githubClientId: value("GITHUB_OAUTH_CLIENT_ID"),
       githubClientSecret: value("GITHUB_OAUTH_CLIENT_SECRET"),
       gitlabClientId: value("GITLAB_OAUTH_CLIENT_ID"),

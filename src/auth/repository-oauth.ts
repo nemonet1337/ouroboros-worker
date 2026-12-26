@@ -51,12 +51,16 @@ export class RepositoryOAuth {
     }
   }
 
+  private get keyId() {
+    return this.config?.keyId ?? "default";
+  }
+
   private client(provider: GitProvider) {
     const id = provider === "github" ? this.config?.githubClientId : this.config?.gitlabClientId;
     const secret = provider === "github" ? this.config?.githubClientSecret : this.config?.gitlabClientSecret;
     const key = Buffer.from(this.config?.encryptionKey ?? "", "base64");
     const origin = this.origin;
-    if (!id || !secret || key.length !== 32 || !origin) return;
+    if (!/^[a-zA-Z0-9_-]{1,48}$/.test(this.keyId) || !id || !secret || key.length !== 32 || !origin) return;
     return { id, secret, key, redirectUri: `${origin}/oauth/repositories/${provider}/callback` };
   }
 
@@ -67,7 +71,7 @@ export class RepositoryOAuth {
   async status(provider: GitProvider) {
     const configured = this.configured(provider);
     const row = configured ? await this.connection(provider) : null;
-    return { configured, account: row?.credentials ? row.account : null, disconnected: !!row && !row.credentials };
+    return { configured, rotationPending: !!row?.credentials && !row.credentials.startsWith(`v2.${this.keyId}.`), account: row?.credentials ? row.account : null, disconnected: !!row && !row.credentials };
   }
 
   async begin(provider: GitProvider, session: string): Promise<string> {
@@ -176,7 +180,19 @@ export class RepositoryOAuth {
       const row = await this.connection(provider);
       if (!row?.credentials) throw new Error(`${provider} OAuth needs to be connected in Admin`);
       const tokens = await this.open(provider, client.key, row.credentials);
-      if (!row.expires_at || row.expires_at > Date.now() + 60_000) return tokens.access;
+      if (!row.expires_at || row.expires_at > Date.now() + 60_000) {
+        if (!row.credentials.startsWith(`v2.${this.keyId}.`)) {
+          const rotated = await this.seal(provider, client.key, tokens);
+          const changed = await this.db.exec(
+            "UPDATE repository_oauth SET credentials=?,version=? WHERE provider=? AND version=? AND (refresh_claim IS NULL OR refresh_until<=?)",
+            [rotated, nonce(), provider, row.version, Date.now()]);
+          if (changed === 0) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            continue;
+          }
+        }
+        return tokens.access;
+      }
       if (!tokens.refresh) throw new Error(`${provider} OAuth expired. Reconnect it in Admin`);
       const claim = nonce();
       const now = Date.now();
@@ -268,23 +284,42 @@ export class RepositoryOAuth {
     const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const data = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: utf8.encode(provider) }, key, utf8.encode(JSON.stringify(tokens)),
+      { name: "AES-GCM", iv, additionalData: utf8.encode(`v2.${this.keyId}.${provider}`) }, key, utf8.encode(JSON.stringify(tokens)),
     );
-    return `${Buffer.from(iv).toString("base64url")}.${Buffer.from(data).toString("base64url")}`;
+    return `v2.${this.keyId}.${Buffer.from(iv).toString("base64url")}.${Buffer.from(data).toString("base64url")}`;
   }
 
   private async open(provider: GitProvider, rawKey: Uint8Array<ArrayBuffer>, stored: string): Promise<Tokens> {
-    try {
-      const [iv, data] = stored.split(".");
-      const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
-      const clear = await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: Buffer.from(iv, "base64url"), additionalData: utf8.encode(provider) },
-        key, Buffer.from(data, "base64url"),
-      );
-      return JSON.parse(new TextDecoder().decode(clear)) as Tokens;
-    } catch {
-      throw new Error("OAuth credentials could not be read. Reconnect in Admin");
+    const parts = stored.split(".");
+    const legacy = parts.length === 2;
+    const [version, id] = parts;
+    if (!legacy && (version !== "v2" || parts.length !== 4)) throw new Error("Unsupported OAuth format");
+    const [iv, data] = parts.slice(-2);
+    const candidates = new Map([[this.keyId, rawKey]]);
+    if (legacy || id !== this.keyId) {
+      try {
+        const previous = JSON.parse(this.config?.previousKeys ?? "{}");
+        for (const [name, value] of Object.entries(previous)) {
+          if (name === this.keyId || typeof value !== "string") continue;
+          const bytes = Buffer.from(value, "base64");
+          if (bytes.length === 32) candidates.set(name, bytes);
+        }
+      } catch {
+        throw new Error("Invalid OAuth key configuration");
+      }
     }
+    for (const [name, bytes] of candidates) {
+      if (!legacy && name !== id) continue;
+      try {
+        const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["decrypt"]);
+        const clear = await crypto.subtle.decrypt({
+          name: "AES-GCM", iv: Buffer.from(iv, "base64url"),
+          additionalData: utf8.encode(legacy ? provider : `v2.${id}.${provider}`),
+        }, key, Buffer.from(data, "base64url"));
+        return JSON.parse(new TextDecoder().decode(clear)) as Tokens;
+      } catch { /* legacy ciphertext has no key identifier */ }
+    }
+    throw new Error("OAuth credentials could not be read. Check previous keys");
   }
 }
 

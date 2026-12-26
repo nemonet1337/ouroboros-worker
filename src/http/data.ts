@@ -1,3 +1,4 @@
+import { publicError } from "../core/errors";
 /**
  * Data-shaping helpers shared by the JSON API (src/http/api.ts) and the
  * SSR HTML fragment routes (src/ui/fragments.tsx). Extracted verbatim from
@@ -101,10 +102,10 @@ export interface MetricsData {
 export async function buildMetricsData(
   inspections: InspectionRepository,
   runs: HealingRunRepository,
-  userId: string
+  userId: string, role = "member"
 ): Promise<MetricsData> {
   const recentInspections = await inspections.listByUser(userId, 100);
-  const recentRuns = await runs.recent(100);
+  const recentRuns = await runs.recent(100, 0, undefined, { id: userId, role });
   const history = recentInspections.map((r) => parseHistoryEntry(r)).reverse();
 
   const inspectionCount = history.length;
@@ -246,7 +247,7 @@ export const DAILY_INSPECTION_LIMIT = 100;
 
 export type InspectionRunOutcome =
   | { ok: true; result: InspectionResult }
-  | { ok: false; status: 429 | 502; code: "rate_limited" | "quota_exceeded" | "inspection_failed"; message: string };
+  | { ok: false; status: 429 | 502; code: "rate_limited" | "quota_exceeded" | "inspection_failed"; message: string; requestId?: string };
 
 /**
  * Per-user rate-limit + daily-quota guarded inspection run, persisted to the
@@ -301,8 +302,8 @@ export async function runUserInspection(opts: {
     await log.info("inspection complete", { id: result.id, grade: result.scoreCard.grade });
     return { ok: true, result };
   } catch (err) {
-    await log.error("inspection failed", { reason: (err as Error).message });
-    return { ok: false, status: 502, code: "inspection_failed", message: (err as Error).message };
+    const { message, requestId } = publicError(err, "inspection_failed").error;
+    return { ok: false, status: 502, code: "inspection_failed", message, requestId };
   }
 }
 

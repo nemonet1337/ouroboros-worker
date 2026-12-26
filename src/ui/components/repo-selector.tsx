@@ -53,7 +53,7 @@ export const RepoSelector: FC<RepoSelectorProps> = ({ repos, selected, sources, 
           {sources.map(({ provider, auth }) => (
             <option value={`${provider}:${auth}`}
               selected={provider === (selected?.provider ?? "github") && auth === (selected?.auth ?? "token")}>
-              {provider === "gitlab" ? "GitLab" : "GitHub"} {auth === "oauth" ? "OAuth" : "Token"}
+              {provider === "gitlab" ? "GitLab" : "GitHub"} {auth === "oauth" ? "OAuth" : auth === "app" ? "App" : "Token"}
             </option>
           ))}
         </select>

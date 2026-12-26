@@ -1,3 +1,4 @@
+import { GitHubApp } from "./auth/github-app";
 import { RepositoryOAuth } from "./auth/repository-oauth";
 import { GitLabProvider } from "./core/gitlab";
 import { GitHubProvider, type RepositoryClient, type RepositoryVcs } from "./core/vcs";
@@ -51,6 +52,7 @@ export interface WorkerContext {
    */
   registrationEnabled?: boolean;
   githubTokenSet: boolean;
+  githubAppRepo?: string;
   /** Node / Cloudflare �̂ǂ���őg�ݗ��Ă�ꂽ���B */
   deployTarget: DeployTarget;
   /** ���̃R���e�L�X�g������ AI �g�[�N�����v�B */
@@ -118,6 +120,7 @@ export function assemble(opts: {
 
   const logger = new Logger({ minLevel: "info" });
   const auth = new AuthService(db);
+  const app = config.githubApp && new GitHubApp(config.githubApp);
   const repositoryOAuth = new RepositoryOAuth(db, config.oauth);
   const repositoryClient: RepositoryClient = (repo) => {
     const provider = repo.provider ?? "github";
@@ -127,7 +130,8 @@ export function assemble(opts: {
     };
     if (provider === "gitlab") return new GitLabProvider(repo.owner, repo.repo, credentials);
     return new GitHubProvider({
-      owner: repo.owner, repo: repo.repo, token: repo.auth === "oauth" ? credentials : config.githubToken,
+      owner: repo.owner, repo: repo.repo, token: repo.auth === "oauth" ? credentials :
+        repo.auth === "app" ? app?.credentials(`${repo.owner}/${repo.repo}`) ?? "" : config.githubToken,
     });
   };
 
@@ -148,6 +152,7 @@ export function assemble(opts: {
     logger,
     registrationEnabled: config.registrationEnabled,
     githubTokenSet: !!config.githubToken,
+    githubAppRepo: config.githubApp?.repository,
     deployTarget,
     usage,
     startedAt: config.startedAt,
