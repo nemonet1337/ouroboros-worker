@@ -202,6 +202,14 @@ export const HealingAnalysisPage: FC<HealingAnalysisPageProps> = ({ user, run, r
         </div>
       )}
 
+      {summary.audit?.length ? (
+        <section class="text-sm">
+          <h3>{summary.dryRun ? "ドライラン" : "修復"}の検証結果</h3>
+          {summary.audit.map((entry) => (
+            <p>{entry.model} · {entry.files.length} ファイル · 構造検証{entry.structural ? "通過" : "失敗"} · CI 未確認 · {entry.elapsedMs} ms</p>
+          ))}
+        </section>
+      ) : null}
       {summary.error && (
         <div class="alert alert-error rounded-xl text-sm">{summary.error}</div>
       )}

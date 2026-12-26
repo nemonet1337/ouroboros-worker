@@ -1,3 +1,4 @@
+import { retryJob, safeMessage } from "../core/errors";
 import type { DbAdapter } from "../db/adapter";
 import type { CodeRunner } from "../core/runner";
 import type { CodeSessionStatus, CodeSessionRow, Patch } from "../types";
@@ -16,6 +17,7 @@ export interface CreateSessionOpts {
 }
 
 export interface GenerateOpts {
+  attempt?: number;
   /** 難易度判定を無視して固定モデルを使う場合の指定。 */
   model?: string;
   reasoningEffort?: RouteDecision["reasoningEffort"];
@@ -83,7 +85,7 @@ export class CodeSessionManager {
       });
     } catch (err) {
       // initializing のままスタックさせず、失敗として記録した上でエラーを表示させる
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = safeMessage(err);
       await this.setError(id, row.user_id, `セッション初期化に失敗しました: ${reason}`);
       throw err;
     }
@@ -100,16 +102,19 @@ export class CodeSessionManager {
       (row.status === "generating" || row.status === "applying") &&
       row.updated_at < Date.now() - CodeSessionManager.STALE_MS
     ) {
-      await this.db.exec(
-        `UPDATE code_sessions SET status = ?, error_message = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+      const updated = await this.db.exec(
+        `UPDATE code_sessions SET status = ?, error_message = ?, updated_at = ? WHERE id = ? AND user_id = ?
+         AND updated_at=? AND NOT EXISTS (SELECT 1 FROM event_delivery WHERE target=code_sessions.id AND state='pending')`,
         [
           "failed",
           "生成がタイムアウトしました。再実行してください",
           Date.now(),
           row.id,
           row.user_id,
+          row.updated_at,
         ]
       );
+      if (updated === 0) return row;
       return { ...row, status: "failed", error_message: "生成がタイムアウトしました。再実行してください" };
     }
     return row;
@@ -167,12 +172,13 @@ export class CodeSessionManager {
       }
 
       await this.db.exec(
-        `UPDATE code_sessions SET generated_patches = ?, status = ?, error_message = NULL, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(patches), "generated", Date.now(), id]
+        `UPDATE code_sessions SET generated_patches = ?, status = ?, error_message = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'generating'`,
+        [JSON.stringify(patches), "generated", Date.now(), id, userId]
       );
       await this.saveRoute(id, userId, result.route);
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      if (opts.attempt && retryJob(err, opts.attempt)) throw err;
+      const reason = safeMessage(err);
       await this.setError(id, userId, `パッチ生成に失敗しました: ${reason}`);
     }
   }
@@ -201,13 +207,14 @@ export class CodeSessionManager {
     if (claimed === 0) throw new Error("code session is already being applied");
     try {
       await this.runner.publish({
-        sessionId: id,
+        sessionId: id, patches,
         branch,
         message: `${row.title}\n\n${row.instruction}`,
         files: patches.map((patch) => ({ path: patch.file, content: patch.fixedContent })),
       });
 
       const pr = await vcs.createPR({
+        draft: true,
         branch,
         baseBranch: row.base_branch,
         title: row.title,

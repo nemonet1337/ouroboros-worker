@@ -1,3 +1,5 @@
+import { allowedPath } from "../code/verifier";
+import { safeMessage } from "../core/errors";
 import { getRoutingConfig } from "../config/settings.keys";
 import { SettingsRepository } from "../db/repositories";
 import type { WorkerContext } from "../context";
@@ -24,7 +26,7 @@ export async function scanHealingRun(ctx: WorkerContext, runId: string): Promise
   const runs = new HealingRunRepository(ctx.ports.db);
   await assertNotCanceled(runId, runs);
   await runs.update(runId, { status: "scanning" });
-  const r = await ctx.ports.runner.scan();
+  const r = await ctx.ports.runner.scan(ctx.config.vcs.baseBranch);
   return r.findings;
 }
 
@@ -49,7 +51,7 @@ export async function inspectHealingRun(
   const query = instruction?.trim() || ANALYSIS_QUERY;
   if (typeof vcs.getRepoFiles === "function") {
     try {
-      const repo = await vcs.getRepoFiles(MAX_ANALYSIS_FILES * 4);
+      const repo = (await vcs.getRepoFiles(MAX_ANALYSIS_FILES * 4, findings.commitHash)).filter(f => allowedPath(f.path));
       const byPath = new Map(repo.map((f) => [f.path, f.content]));
       const routing = await getRoutingConfig(new SettingsRepository(ctx.ports.db));
       const selected = await selectPathsForAnalysis({
@@ -68,9 +70,9 @@ export async function inspectHealingRun(
         files = repo.slice(0, MAX_ANALYSIS_FILES).map((f) => ({ path: f.path, content: f.content }));
       }
     } catch (err) {
-      console.warn("[healing] related file selection failed:", err instanceof Error ? err.message : err);
+      console.warn("[healing] related file selection failed:", safeMessage(err));
       files = typeof vcs.getRepoFiles === "function"
-        ? (await vcs.getRepoFiles(MAX_ANALYSIS_FILES)).slice(0, MAX_ANALYSIS_FILES)
+        ? (await vcs.getRepoFiles(MAX_ANALYSIS_FILES, findings.commitHash)).filter(f => allowedPath(f.path)).slice(0, MAX_ANALYSIS_FILES)
         : [];
     }
   }
@@ -140,7 +142,7 @@ export async function inspectHealingRun(
     inspection_id: inspectionId,
     model,
     summary: JSON.stringify({
-      ...prev,
+      ...prev, baseSha: findings.commitHash, error: undefined,
       analysis: { ...analysis, usage: prev.analysis?.usage },
       groups,
     }),

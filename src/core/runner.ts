@@ -7,6 +7,8 @@ export interface RunnerScanResult {
 }
 
 export interface RunnerFixResult {
+  baseSha?: string;
+  model?: string;
   success: boolean;
   patches: Patch[];
   branch?: string;
@@ -15,6 +17,9 @@ export interface RunnerFixResult {
 }
 
 export interface RunFixOptions {
+  expectedBase?: string;
+  beforeWrite?: () => Promise<void>;
+  branchId?: string;
   group: FindingGroup;
   baseBranch: string;
   branchPrefix: string;
@@ -28,7 +33,7 @@ export interface RunFixOptions {
 }
 
 export interface HealingRunner {
-  scan(): Promise<RunnerScanResult>;
+  scan(branch?: string): Promise<RunnerScanResult>;
   applyFix(opts: RunFixOptions): Promise<RunnerFixResult>;
 }
 
@@ -47,6 +52,7 @@ export interface CodeSearchResult {
 }
 
 export interface CodePublishOptions {
+  patches?: Patch[];
   sessionId: string;
   branch: string;
   message: string;

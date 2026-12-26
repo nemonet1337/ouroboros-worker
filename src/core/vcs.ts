@@ -45,6 +45,7 @@ export interface VcsIssue {
 }
 
 export interface CreatePROptions {
+  draft?: boolean;
   branch: string;
   baseBranch: string;
   title: string;
@@ -171,7 +172,7 @@ export class GitHubProvider implements RepositoryVcs {
       if (location.origin !== "https://codeload.github.com") throw new Error("Unexpected GitHub archive redirect");
       res = await fetch(location, { redirect: "error", signal: AbortSignal.timeout(60_000) });
     }
-    if (!res.ok || !res.body) throw new Error(`GitHub archive could not be fetched: ${res.status}`);
+    if (!res.ok || !res.body) throw new GitHubApiError(res.status, "GET", "archive");
     return readRepositoryArchive(res.body, maxFiles);
   }
 
@@ -182,7 +183,7 @@ export class GitHubProvider implements RepositoryVcs {
     try {
       pr = await this.api<PullRequest>("/pulls", {
         method: "POST",
-        body: JSON.stringify({ title, body: opts.body, head: opts.branch, base: opts.baseBranch }),
+        body: JSON.stringify({ title, body: opts.body, head: opts.branch, base: opts.baseBranch, draft: opts.draft }),
       });
     } catch (error) {
       if (!(error instanceof GitHubApiError && error.status === 422)) throw error;

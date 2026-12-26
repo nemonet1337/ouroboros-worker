@@ -15,7 +15,7 @@ export function parseGeneratedPatches(raw: string): { patches: Patch[]; error?: 
     candidates.push(cleaned.slice(bracketStart, bracketEnd + 1));
   }
 
-  let lastErr = `AI 応答の JSON パースに失敗しました: ${cleaned.slice(0, 200)}`;
+  let lastErr = "AI 応答の JSON パースに失敗しました。";
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as { patches?: unknown } | unknown[];

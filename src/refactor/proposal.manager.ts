@@ -106,6 +106,7 @@ ${compact}`;
 
     const branch = `refactor/${inspectionId.slice(0, 8)}`;
     await runner.publish({
+      patches,
       sessionId: inspectionId,
       branch,
       message: `Refactor Proposal: ${instruction.slice(0, 70)}`,
@@ -113,6 +114,7 @@ ${compact}`;
     });
 
     const pr = await this.vcs.createPR({
+      draft: true,
       branch,
       baseBranch: this.defaultBranch,
       title: `Refactor Proposal: ${instruction.slice(0, 50)}`,

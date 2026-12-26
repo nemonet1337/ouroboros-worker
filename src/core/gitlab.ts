@@ -124,7 +124,7 @@ export class GitLabProvider implements RepositoryVcs {
     const mr = existing ?? await this.json<MergeRequest>(path, {
       method: "POST",
       body: JSON.stringify({
-        title: opts.title.slice(0, 255), description: opts.body,
+        title: ((opts.draft ? "Draft: " : "") + opts.title).slice(0, 255), description: opts.body,
         source_branch: opts.branch, target_branch: opts.baseBranch, labels: opts.labels?.join(","),
       }),
     });

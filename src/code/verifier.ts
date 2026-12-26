@@ -6,8 +6,26 @@ export interface VerifyResult {
   warnings: string[];
 }
 
-const DANGEROUS_PATH =
-  /(^|\/)\.env($|\.)|(^|\/)id_rsa($|\.)|(^|\/)credentials\.json$|\.pem$/i;
+export const MAX_FILES = 10;
+export const MAX_BYTES = 256 * 1024;
+const protectedPath = /(^|\/)(\.git|\.github|\.gitlab|\.circleci|\.ssh|\.aws|\.env|\.npmrc|\.netrc|\.gitlab-ci|id_(?:rsa|ed25519)|credentials|secrets?|package(?:-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|requirements\.txt|pyproject\.toml|Cargo\.toml|go\.mod|Dockerfile|wrangler)(?:$|[./])|\.(?:key|pem|p12|pfx)$/i;
+
+export function allowedPath(path: string): boolean {
+  return typeof path === "string" && path.length > 0 && path.length <= 512 && path.trim() === path &&
+    !/[\\:%?#\x00-\x1f\x7f]/.test(path) && !protectedPath.test(path) &&
+    !path.split("/").some(part => !part || part === "." || part === "..");
+}
+
+function unsafeChange(before: string, after: string): boolean {
+  const guards = /\b(?:assert\w*|expect|it|test|describe|\w*auth\w*|verify\w*|\w*permission\w*|csrf|cors|helmet|requireAdmin|\w*role\w*)\b/i;
+  const risky = /\b(?:fetch|axios|XMLHttpRequest|WebSocket|eval|exec|spawn|sendBeacon|require|import\s*\()\b|https?:\/\/|\.skip\b|\.todo\b|rejectUnauthorized|NODE_TLS_REJECT_UNAUTHORIZED|@ts-ignore|@ts-nocheck/i;
+  const lines = (text: string) => text.split(/\r?\n/).map(line => line.trim());
+  const a = lines(before), b = lines(after);
+  if (a.some(line => /\b(?:assert\w*|expect|describe|test|it)\s*\(/.test(line)) && before !== after) return true;
+  if (a.filter(line => guards.test(line)).join("\n") !== b.filter(line => guards.test(line)).join("\n")) return true;
+  const old = new Set(a);
+  return b.some(line => !old.has(line) && risky.test(line));
+}
 
 export function verifyPatches(
   patches: Patch[],
@@ -23,13 +41,15 @@ export function verifyPatches(
     return { ok: false, errors: ["patches が空です"], warnings };
   }
 
+  if (patches.length > MAX_FILES) return { ok: false, errors: ["変更ファイル数超過"], warnings };
+  const seen = new Set<string>();
   for (const patch of patches) {
     if (!patch?.file) {
       errors.push("file が無いパッチがあります");
       continue;
     }
-    if (DANGEROUS_PATH.test(patch.file)) {
-      errors.push(`${patch.file}: 秘密情報パスは変更できません`);
+    if (!allowedPath(patch.file)) {
+      errors.push("不正なパス、秘密情報、保護された設定は変更できません");
       continue;
     }
     if (typeof patch.fixedContent !== "string") {
@@ -37,18 +57,34 @@ export function verifyPatches(
       continue;
     }
 
+    const path = patch.file.normalize().toLowerCase();
+    if (seen.has(path)) errors.push("対象ファイルが重複しています");
+    seen.add(path);
     const existing = byPath.get(patch.file);
+    if (!patch.fixedContent.trim() || new TextEncoder().encode(patch.fixedContent).length > MAX_BYTES ||
+        (existing && new TextEncoder().encode(existing).length > MAX_BYTES)) {
+      errors.push("空またはサイズ上限を超える変更です");
+      continue;
+    }
+    if (existing === undefined && known.has(patch.file)) errors.push("元ファイルが未取得です");
+    if (existing !== undefined && /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\./.test(path)) {
+      errors.push("既存テストの変更には手動確認が必要です");
+    }
+    if (unsafeChange(existing ?? "", patch.fixedContent)) errors.push("テスト、認証または外部通信の変更には手動確認が必要です");
+    if (path.endsWith(".json")) {
+      try { JSON.parse(patch.fixedContent); } catch { errors.push("JSON 構文エラー"); }
+    }
     const isNew = existing === undefined && !known.has(patch.file);
     if (isNew) {
-      if (patch.originalContent && patch.originalContent.length > 0) {
-        warnings.push(`${patch.file}: 新規ファイルなのに originalContent があります`);
+      if (patch.originalContent !== undefined && patch.originalContent !== "") {
+        errors.push(`${patch.file}: 新規ファイルなのに originalContent があります`);
       }
     } else if (existing !== undefined) {
       const original = patch.originalContent ?? "";
       if (original !== existing) {
         errors.push(`${patch.file}: originalContent が実ファイルと一致しません`);
       }
-      if (patch.fixedContent === existing) {
+      if (patch.fixedContent.replace(/\r\n/g, "\n").trim() === existing.replace(/\r\n/g, "\n").trim()) {
         errors.push(`${patch.file}: 変更がありません`);
       }
     }

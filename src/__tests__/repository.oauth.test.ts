@@ -214,6 +214,10 @@ it.each(["github", "gitlab"] as const)("healing writes no files to %s during a d
       fixStrategy: { title: "Correct constant", steps: [], rationale: "Fix" },
     },
   };
+  const invalid = new RepoRunner(vcs, mockAi("function invalid() {"), db, { provider, owner: "group", repo: "project" });
+  expect(await invalid.applyFix({ ...opts, dryRun: false })).toMatchObject({ success: false, iterations: 2 });
+  expect(await runner.applyFix({ ...opts, expectedBase: "outdated", dryRun: false })).toMatchObject({ success: false });
+  expect(vcs.writeBranch).not.toHaveBeenCalled();
   expect(await runner.applyFix(opts)).toMatchObject({ success: true, branch: undefined });
   expect(vcs.writeBranch).not.toHaveBeenCalled();
   expect(await runner.applyFix({ ...opts, dryRun: false })).toMatchObject({ success: true, branch: expect.any(String) });

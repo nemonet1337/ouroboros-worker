@@ -19,6 +19,14 @@ export interface HealingSummaryPr {
 
 export interface HealingSummary {
   repoUrl?: string;
+  baseSha?: string;
+  retries?: number;
+  dryRun?: boolean;
+  audit?: Array<{
+    model: string; baseSha?: string; promptVersion: string; elapsedMs: number;
+    repairs: number; structural: boolean; ci: "unverified"; failure?: string;
+    files: { path: string; originalHash: string; patchHash: string }[];
+  }>;
   error?: string;
   canceled?: boolean;
   at?: number;
