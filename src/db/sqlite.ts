@@ -24,9 +24,9 @@ export class SqliteAdapter implements DbAdapter {
     }
   }
 
-  async exec(sql: string, params: SqlParam[] = []): Promise<void> {
+  async exec(sql: string, params: SqlParam[] = []): Promise<number> {
     const stmt = this.db.prepare(sql);
-    stmt.run(...(params ?? []));
+    return Number(stmt.run(...params).changes);
   }
 
   async batch(statements: { sql: string; params?: SqlParam[] }[]): Promise<void> {

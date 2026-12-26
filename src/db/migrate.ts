@@ -56,12 +56,9 @@ export async function runMigrations(db: DbAdapter): Promise<string[]> {
 
   for (const migration of loadMigrations()) {
     if (applied.has(migration.id)) continue;
-    for (const statement of migration.statements) {
-      await db.exec(statement);
-    }
-    await db.exec(`INSERT INTO _migrations (id, applied_at) VALUES (?, ?)`, [
-      migration.id,
-      Date.now(),
+    await db.batch([
+      ...migration.statements.map((sql) => ({ sql })),
+      { sql: "INSERT INTO _migrations (id, applied_at) VALUES (?, ?)", params: [migration.id, Date.now()] },
     ]);
     ran.push(migration.id);
   }

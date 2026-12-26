@@ -24,6 +24,9 @@ jobs:
       - run: npm run typecheck
 
       - run: npm run test
+        env:
+          TEST_D1: "1"
+          WRANGLER_SEND_METRICS: "false"
 
   # Cloudflare Worker ビルドの回帰検証。--dry-run は認証不要なので
   # Cloudflare シークレットは不要。型エラー・未解決 import をここで検出する。

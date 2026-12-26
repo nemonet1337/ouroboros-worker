@@ -263,7 +263,8 @@ export class InspectionRepository {
     const cutoff = Date.now() - olderThanMs;
     const rows = await this.db.query<{ id: string; user_id: string }>(
       `SELECT id, user_id FROM inspections
-       WHERE status IN ('queued', 'indexing', 'searching', 'analyzing') AND created_at < ?`,
+       WHERE status IN ('queued', 'indexing', 'searching', 'analyzing') AND created_at < ?
+         AND NOT EXISTS (SELECT 1 FROM event_delivery WHERE target=inspections.id AND state='pending')`,
       [cutoff]
     );
     for (const r of rows) {
@@ -304,10 +305,12 @@ export class InspectionRepository {
   }
 }
 
+type RunViewer = { id: string; role: string };
+
 export class HealingRunRepository {
   constructor(private readonly db: DbAdapter) {}
 
-  async create(row: HealingRunRow): Promise<void> {
+  async create(row: HealingRunRow, scheduled = false): Promise<void> {
     await this.db.exec(
       `INSERT INTO healing_runs (
          id, user_id, status, trigger, workflow_id, summary, tag,
@@ -316,7 +319,7 @@ export class HealingRunRepository {
          fix_model, fix_prompt_tokens, fix_completion_tokens,
          fix_cached_prompt_tokens, fix_cache_write_prompt_tokens,
          created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ${scheduled ? "ON CONFLICT(id) DO NOTHING" : ""}`,
       [
         row.id,
         row.user_id,
@@ -379,50 +382,43 @@ export class HealingRunRepository {
     sets.push("updated_at = ?");
     params.push(Date.now());
     params.push(id);
-    await this.db.exec(`UPDATE healing_runs SET ${sets.join(", ")} WHERE id = ?`, params);
+    await this.db.exec(`UPDATE healing_runs SET ${sets.join(", ")} WHERE id = ? AND status <> 'canceled'`, params);
   }
 
   /**
    * 実行履歴を新しい順で取得。
    * status を渡すと一致するものだけ。`active` は進行中の別名。
    */
-  async recent(limit = 50, offset = 0, status?: string): Promise<HealingRunRow[]> {
-    if (status === "active") {
-      return this.db.query<HealingRunRow>(
-        `SELECT * FROM healing_runs
-         WHERE status IN (${HEALING_ACTIVE_SQL})
-         ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-        [limit, offset]
-      );
+  async recent(limit = 50, offset = 0, status?: string, viewer?: RunViewer): Promise<HealingRunRow[]> {
+    const filters: string[] = [];
+    const params: (string | number)[] = [];
+    if (viewer && viewer.role !== "admin") {
+      filters.push("user_id = ?");
+      params.push(viewer.id);
     }
-    if (status) {
-      return this.db.query<HealingRunRow>(
-        `SELECT * FROM healing_runs WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-        [status, limit, offset]
-      );
+    if (status === "active") filters.push(`status IN (${HEALING_ACTIVE_SQL})`);
+    else if (status) {
+      filters.push("status = ?");
+      params.push(status);
     }
+    const where = filters.length ? " WHERE " + filters.join(" AND ") : "";
     return this.db.query<HealingRunRow>(
-      `SELECT * FROM healing_runs ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-      [limit, offset]
+      `SELECT * FROM healing_runs${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
     );
   }
 
-  async find(id: string): Promise<HealingRunRow | undefined> {
+  async find(id: string, viewer?: RunViewer): Promise<HealingRunRow | undefined> {
+    const scoped = viewer && viewer.role !== "admin";
     const rows = await this.db.query<HealingRunRow>(
-      `SELECT * FROM healing_runs WHERE id = ?`,
-      [id]
+      `SELECT * FROM healing_runs WHERE id = ?${scoped ? " AND user_id = ?" : ""}`,
+      scoped ? [id, viewer.id] : [id]
     );
     return rows[0];
   }
 
-  /** 進行中の修復実行。通知欄用。analyzed（修復待ち）は含まない。 */
-  async listActive(limit = 10): Promise<HealingRunRow[]> {
-    return this.db.query<HealingRunRow>(
-      `SELECT * FROM healing_runs
-       WHERE status IN (${HEALING_ACTIVE_SQL})
-       ORDER BY created_at DESC LIMIT ?`,
-      [limit]
-    );
+  async listActive(limit = 10, viewer?: RunViewer): Promise<HealingRunRow[]> {
+    return this.recent(limit, 0, "active", viewer);
   }
 
   /** 60 分以上進行中のままの修復を failed にする。解析サマリは残す。 */
@@ -431,7 +427,8 @@ export class HealingRunRepository {
     const rows = await this.db.query<{ id: string; summary: string | null }>(
       `SELECT id, summary FROM healing_runs
        WHERE status IN (${HEALING_ACTIVE_SQL})
-         AND updated_at < ?`,
+         AND updated_at < ? AND NOT EXISTS
+           (SELECT 1 FROM event_delivery WHERE target=healing_runs.id AND state='pending')`,
       [cutoff]
     );
     for (const r of rows) {
@@ -515,7 +512,8 @@ export class CodeSessionRepository {
     const cutoff = Date.now() - olderThanMs;
     const rows = await this.db.query<{ id: string; user_id: string }>(
       `SELECT id, user_id FROM code_sessions
-       WHERE status IN ('generating', 'applying') AND updated_at < ?`,
+       WHERE status IN ('generating', 'applying') AND updated_at < ?
+         AND NOT EXISTS (SELECT 1 FROM event_delivery WHERE target=code_sessions.id AND state='pending')`,
       [cutoff]
     );
     for (const r of rows) {
